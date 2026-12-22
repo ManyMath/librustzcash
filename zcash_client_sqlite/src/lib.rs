@@ -816,6 +816,36 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
 }
 
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Resolve a wallet nullifier without filtering out locked, spent, or
+    /// low-value notes. The caller can then use `InputSource::get_spendable_note`
+    /// to validate this exact input separately from automatic coin selection.
+    pub fn note_id_for_nullifier(
+        &self,
+        pool: ShieldedPool,
+        nf: [u8; 32],
+    ) -> Result<Option<(AccountUuid, NoteId)>, SqliteClientError> {
+        use rusqlite::OptionalExtension;
+        let TableConstants {
+            table_prefix,
+            output_index_col,
+            ..
+        } = wallet::common::table_constants::<SqliteClientError>(pool)?;
+        let sql = format!(
+            "SELECT a.uuid, t.txid, n.{output_index_col}
+             FROM {table_prefix}_received_notes n
+             JOIN accounts a ON a.id=n.account_id
+             JOIN transactions t ON t.id_tx=n.transaction_id
+             WHERE n.nf=?"
+        );
+        let conn = self.conn.borrow();
+        conn.query_row(&sql, [nf], |row| {
+            let id = NoteId::new(TxId::from_bytes(row.get(1)?), pool, row.get(2)?);
+            Ok((AccountUuid(row.get(0)?), id))
+        })
+        .optional()
+        .map_err(SqliteClientError::from)
+    }
+
     /// Check a previously stored payment for rebroadcast against the scanned chain.
     /// The caller checks expiry, network upgrade and the scanned tip separately.
     ///
