@@ -1,7 +1,7 @@
 //! Functions common to Sapling and Orchard support in the wallet.
 
 use incrementalmerkletree::Position;
-use rusqlite::{Connection, Row, ToSql, named_params, types::Value};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, types::Value};
 use std::{num::NonZeroU64, rc::Rc};
 
 use zcash_client_backend::{
@@ -10,7 +10,7 @@ use zcash_client_backend::{
         scanning::ScanPriority,
         wallet::{ConfirmationsPolicy, SpendPurpose, TargetHeight, input_selection::LockFilter},
     },
-    wallet::ReceivedNote,
+    wallet::{NoteId, ReceivedNote},
 };
 use zcash_primitives::transaction::{TxId, fees::zip317};
 use zcash_protocol::{
@@ -276,6 +276,38 @@ pub(crate) fn get_nullifiers<N, F: Fn(&[u8]) -> Result<N, SqliteClientError>>(
     let res: Vec<_> = nullifiers.collect::<Result<_, _>>()?;
     Ok(res)
 }
+
+/// Finds the received note in `pool` that has the given nullifier, whatever its state.
+///
+/// See [`WalletDb::note_id_for_nullifier`] for the contract.
+///
+/// [`WalletDb::note_id_for_nullifier`]: crate::WalletDb::note_id_for_nullifier
+pub(crate) fn note_id_for_nullifier(
+    conn: &Connection,
+    pool: ShieldedPool,
+    nf: [u8; 32],
+) -> Result<Option<(AccountUuid, NoteId)>, SqliteClientError> {
+    let TableConstants {
+        table_prefix,
+        output_index_col,
+        ..
+    } = table_constants::<SqliteClientError>(pool)?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT a.uuid, t.txid, rn.{output_index_col}
+         FROM {table_prefix}_received_notes rn
+         JOIN accounts a ON a.id = rn.account_id
+         JOIN transactions t ON t.id_tx = rn.transaction_id
+         WHERE rn.nf = :nf"
+    ))?;
+    Ok(stmt
+        .query_row(named_params![":nf": nf], |row| {
+            let txid = TxId::from_bytes(row.get(1)?);
+            let note_id = NoteId::new(txid, pool, row.get(2)?);
+            Ok((AccountUuid(row.get(0)?), note_id))
+        })
+        .optional()?)
+}
+
 // The `clippy::let_and_return` lint is explicitly allowed here because a bug in Clippy
 // (https://github.com/rust-lang/rust-clippy/issues/11308) means it fails to identify that the `result` temporary
 // is required in order to resolve the borrows involved in the `query_and_then` call.
@@ -1350,8 +1382,10 @@ pub(crate) fn unspent_notes_meta<P: consensus::Parameters>(
 mod tests {
     use rusqlite::{Connection, named_params};
     use zcash_client_backend::data_api::{
+        InputSource, OutputLockStore,
         scanning::ScanPriority,
         testing::{AddressType, TestBuilder, pool::ShieldedPoolTester, sapling::SaplingPoolTester},
+        wallet::{TargetHeight, input_selection::LockFilter},
     };
     use zcash_primitives::{block::BlockHash, transaction::fees::zip317};
     use zcash_protocol::{
@@ -1362,7 +1396,14 @@ mod tests {
     };
 
     use crate::{
-        testing::{BlockCache, db::TestDbFactory},
+        testing::{
+            BlockCache,
+            db::TestDbFactory,
+            sent_payment::{
+                NOTE_VALUE, PAYMENT_VALUE, POOLS, State, account_id, empty_wallet, pay,
+                receive_note, table_stem,
+            },
+        },
         wallet::scanning::priority_code,
     };
 
@@ -1397,6 +1438,127 @@ mod tests {
                 .activating_through(NetworkUpgrade::Nu7, nu7)
                 .expect("NU7 activates no earlier than NU6.3")
         })
+    }
+
+    /// Asserts that the wallet finds the note of `pool` with the nullifier `nf`, and that the
+    /// result identifies a note of `exp_value`.
+    fn assert_finds_note(st: &State, pool: ShieldedPool, nf: [u8; 32], exp_value: Zatoshis) {
+        let db = st.wallet().db();
+        let (account, note_id) = db
+            .note_id_for_nullifier(pool, nf)
+            .unwrap()
+            .unwrap_or_else(|| panic!("the {pool:?} note is found"));
+        assert_eq!(account, account_id(st));
+        assert_eq!(note_id.protocol(), pool);
+
+        // Read the value from the table, because a spent note cannot be read as spendable.
+        let index_col = match pool {
+            ShieldedPool::Sapling => "output_index",
+            ShieldedPool::Orchard | ShieldedPool::Ironwood => "action_index",
+        };
+        let value = st
+            .wallet()
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT n.value FROM {}s n JOIN transactions t ON t.id_tx = n.transaction_id
+                     WHERE t.txid = :txid AND n.{index_col} = :output_index AND n.nf = :nf",
+                    table_stem(pool)
+                ),
+                named_params![
+                    ":txid": note_id.txid().as_ref(),
+                    ":output_index": note_id.output_index(),
+                    ":nf": nf,
+                ],
+                |row| row.get::<_, u64>(0),
+            )
+            .unwrap();
+        assert_eq!(Zatoshis::from_u64(value).unwrap(), exp_value);
+    }
+
+    #[test]
+    fn note_id_for_nullifier_finds_a_note_in_any_state() {
+        for pool in POOLS {
+            let mut st = empty_wallet(*pool);
+            st.generate_and_scan_empty_blocks(1);
+            // This note is worth less than the fee to spend it.
+            let (_, dust_nf) = receive_note(&mut st, *pool, Zatoshis::const_from_u64(1));
+            let (height, nf) = receive_note(&mut st, *pool, NOTE_VALUE);
+            assert_finds_note(&st, *pool, dust_nf, Zatoshis::const_from_u64(1));
+            assert_finds_note(&st, *pool, nf, NOTE_VALUE);
+
+            // The result selects the note for `InputSource::get_spendable_note`.
+            let (_, note_id) = st
+                .wallet()
+                .db()
+                .note_id_for_nullifier(*pool, nf)
+                .unwrap()
+                .unwrap();
+            let note = st
+                .wallet()
+                .get_spendable_note(
+                    note_id.txid(),
+                    *pool,
+                    u32::from(note_id.output_index()),
+                    TargetHeight::from(height + 1),
+                    LockFilter::Unfiltered,
+                )
+                .unwrap()
+                .expect("the unspent note is spendable");
+            assert_eq!(note.note().value(), NOTE_VALUE);
+
+            st.wallet()
+                .conn()
+                .execute(
+                    &format!(
+                        "UPDATE {}s SET lock_expiry_height = :height, lock_owner = zeroblob(32)",
+                        table_stem(*pool)
+                    ),
+                    named_params![":height": u32::from(height) + 1],
+                )
+                .unwrap();
+            assert_finds_note(&st, *pool, nf, NOTE_VALUE);
+            let account = account_id(&st);
+            st.wallet_mut().clear_locked_outputs(account).unwrap();
+
+            // The note is spent, first by an unmined payment and then by a mined one.
+            let txid = pay(&mut st, *pool, PAYMENT_VALUE);
+            assert_finds_note(&st, *pool, nf, NOTE_VALUE);
+            let (mined_height, _) = st.generate_next_block_including(txid);
+            st.scan_cached_blocks(mined_height, 1);
+            assert_finds_note(&st, *pool, nf, NOTE_VALUE);
+
+            // A reorganization returns the note to the unmined state.
+            st.truncate_to_height(height - 2);
+            assert_finds_note(&st, *pool, nf, NOTE_VALUE);
+        }
+    }
+
+    #[test]
+    fn note_id_for_nullifier_finds_only_the_given_nullifier_and_pool() {
+        for pool in POOLS {
+            let mut st = empty_wallet(*pool);
+            let (_, nf) = receive_note(&mut st, *pool, NOTE_VALUE);
+            let db = st.wallet().db();
+            for other_pool in POOLS.iter().filter(|other| *other != pool) {
+                assert_eq!(db.note_id_for_nullifier(*other_pool, nf).unwrap(), None);
+            }
+            let mut unknown_nf = nf;
+            unknown_nf[0] ^= 1;
+            assert_eq!(db.note_id_for_nullifier(*pool, unknown_nf).unwrap(), None);
+        }
+    }
+
+    #[cfg(not(feature = "orchard"))]
+    #[test]
+    fn note_id_for_nullifier_rejects_an_unsupported_pool() {
+        let st = empty_wallet(ShieldedPool::Sapling);
+        for pool in [ShieldedPool::Orchard, ShieldedPool::Ironwood] {
+            assert_matches::assert_matches!(
+                st.wallet().db().note_id_for_nullifier(pool, [0; 32]),
+                Err(crate::error::SqliteClientError::UnsupportedPoolType(_))
+            );
+        }
     }
 
     #[test]
