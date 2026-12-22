@@ -376,6 +376,30 @@ impl<C: Borrow<Connection>, P, CL> PoolMigrationRead for PoolMigrations<C, P, CL
     }
 }
 
+impl<P, CL, R> crate::WalletDb<crate::SqlTransaction<'_>, P, CL, R> {
+    /// Update an existing Orchard migration in the wallet transaction that
+    /// acquires its proof locks or records the result of a submission.
+    /// Refuse stale updates after cancellation or supersession.
+    pub fn replace_orchard_migration(
+        &mut self,
+        account: AccountUuid,
+        migration: crate::pool_migration::MigrationUuid,
+        state: &MigrationState,
+    ) -> Result<(), Error> {
+        let tx = self.conn.0;
+        let account_id =
+            crate::wallet::get_account_ref(tx, account).map_err(|e| Error::Wallet(Box::new(e)))?;
+        let current = Store::new(&**tx, &TABLES, account_id).list_migrations()?;
+        if !current
+            .iter()
+            .any(|m| m.id() == migration && !m.status().is_terminal())
+        {
+            return Err(Error::Corrupt("migration is no longer active"));
+        }
+        store::replace_migration(tx, &TABLES, account_id, state)
+    }
+}
+
 impl<C, P, CL> PoolMigrationWrite for PoolMigrations<C, P, CL>
 where
     C: BorrowMut<Connection>,
@@ -2915,6 +2939,70 @@ mod tests {
             assert_eq!(load_migration(&mut conn, account), exp_migration);
             assert_eq!(locked_owners(&conn), vec![TRANSFER_LOCK, OTHER_LOCK]);
         }
+    }
+
+    /// A replacement inside a wallet transaction is undone with it: neither the new state nor the
+    /// release of the transfer's lock survives an error that the caller returns afterwards.
+    #[test]
+    fn replace_orchard_migration_rolls_back_with_the_wallet_transaction() {
+        let (mut conn, account) = funded_transfer_db();
+        let stored = load_migration(&mut conn, account);
+        let id = active_migration_id(&mut conn, account);
+        let owners = locked_owners(&conn);
+        let superseded = with_status(&stored, MigrationStatus::Superseded);
+
+        let mut db = crate::WalletDb::from_connection(&mut conn, NET, SystemClock, ());
+        let result = db.transactionally::<_, (), Error>(|wdb| {
+            wdb.replace_orchard_migration(account, id, &superseded)?;
+            Err(Error::Corrupt("injected"))
+        });
+        assert!(matches!(result, Err(Error::Corrupt("injected"))));
+
+        assert_eq!(load_migration(&mut conn, account), stored);
+        assert_eq!(locked_owners(&conn), owners);
+    }
+
+    /// Once a migration is terminal, a caller that still holds its earlier state cannot write it.
+    #[test]
+    fn replace_orchard_migration_refuses_a_migration_that_is_no_longer_active() {
+        let (mut conn, account) = funded_transfer_db();
+        let stored = load_migration(&mut conn, account);
+        let id = active_migration_id(&mut conn, account);
+        let superseded = with_status(&stored, MigrationStatus::Superseded);
+
+        let replace = |conn: &mut Connection, id, state: &MigrationState| {
+            crate::WalletDb::from_connection(conn, NET, SystemClock, ())
+                .transactionally(|wdb| wdb.replace_orchard_migration(account, id, state))
+        };
+        let other = crate::pool_migration::MigrationUuid::from_uuid(Uuid::new_v4());
+        assert!(replace(&mut conn, other, &stored).is_err());
+        replace(&mut conn, id, &superseded).expect("the migration is active");
+        assert!(replace(&mut conn, id, &stored).is_err());
+    }
+
+    fn active_migration_id(
+        conn: &mut Connection,
+        account: AccountUuid,
+    ) -> crate::pool_migration::MigrationUuid {
+        PoolMigrations::for_account(NET, SystemClock, conn, account)
+            .expect("account exists")
+            .list_migrations()
+            .expect("lists the migrations")
+            .iter()
+            .find(|m| !m.status().is_terminal())
+            .expect("a migration is active")
+            .id()
+    }
+
+    fn with_status(state: &MigrationState, status: MigrationStatus) -> MigrationState {
+        MigrationState::from_parts(
+            status,
+            state.denominations().clone(),
+            state.preparation().clone(),
+            state.transactions().to_vec(),
+            state.anchor_bucket_interval(),
+            state.replan_threshold(),
+        )
     }
 
     /// Cancel classifies every transaction off its lifecycle column, releases exactly the
