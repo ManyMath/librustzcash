@@ -510,6 +510,120 @@ pub struct ExtensionTransaction<'conn> {
     conn: &'conn rusqlite::Connection,
 }
 
+/// Proof that this connection saw no previous transaction or pending discovery
+/// before an initial outgoing write. This value cannot be recreated on restart.
+pub struct InitialSend(TxId);
+
+impl ExtensionTransaction<'_> {
+    /// Call in the same transaction, immediately before recording a new outgoing
+    /// spend. A transaction already known to the wallet may have been disclosed.
+    pub fn initial_send(&self, txid: TxId) -> rusqlite::Result<InitialSend> {
+        self.conn.query_row(
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM transactions WHERE txid=?1)
+                 AND NOT EXISTS (SELECT 1 FROM tx_retrieval_queue WHERE txid=?1)
+                 AND NOT EXISTS (SELECT 1 FROM transparent_spend_map WHERE prevout_txid=?1)",
+            [txid.as_ref()],
+            |_| Ok(InitialSend(txid)),
+        )
+    }
+}
+
+impl<P: consensus::Parameters, CL, R> WalletDb<SqlTransaction<'_>, P, CL, R> {
+    /// Revoke a fresh spend only after the caller has established that the
+    /// original dispatch could not propagate. The caller must hold an exclusive
+    /// connection across the initial commit and refusal and check the live
+    /// attempt in the same transaction. Pass its post-commit change counter.
+    /// Use the original lock owner for an active migration awaiting a new try.
+    pub fn abandon_initial_send(
+        &mut self,
+        send: InitialSend,
+        account: AccountUuid,
+        raw: &[u8],
+        changes: u64,
+        reservation: Option<LockOwner>,
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.0;
+        if tx.total_changes() != changes {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let (id, expiry): (i64, u32) = tx.query_row(
+            "SELECT id_tx, expiry_height FROM transactions
+             WHERE txid = ?1 AND raw = ?2 AND created IS NOT NULL
+             AND mined_height IS NULL AND block IS NULL AND tx_index IS NULL
+             AND confirmed_unmined_at_height IS NULL
+             AND (SELECT foreign_keys FROM pragma_foreign_keys) = 1
+             AND (SELECT locking_mode FROM pragma_locking_mode) = 'exclusive'",
+            (send.0.as_ref(), raw),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        // The received outputs, spends, sent notes and dependent requests are
+        // foreign-key children of this transaction. A descendant or competing
+        // spend must never disappear when those foreign keys cascade.
+        // An expired, unmined sibling remains in history but no longer
+        // encumbers the input. Match selection's next-block spend rule.
+        let target = wallet::mempool_height(tx)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let conflict = wallet::common::tx_unexpired_condition(&self.params, "other");
+        let mut inputs = 0;
+        for kind in [
+            "sapling_received_note",
+            "orchard_received_note",
+            "ironwood_received_note",
+            "transparent_received_output",
+        ] {
+            let (count, unsafe_count): (usize, usize) = tx.query_row(
+                &format!(
+                    "SELECT count(*), COALESCE(SUM(
+                       s.transaction_id <> :payment OR n.transaction_id = :payment
+                       OR n.lock_owner IS NOT NULL OR a.uuid <> :account
+                       OR EXISTS (SELECT 1 FROM {kind}_spends sibling
+                           JOIN transactions other ON other.id_tx = sibling.transaction_id
+                           WHERE sibling.{kind}_id=n.id AND other.id_tx <> :payment
+                             AND ({conflict}))
+                     ),0)
+                     FROM {kind}_spends s JOIN {kind}s n ON n.id=s.{kind}_id
+                     JOIN accounts a ON a.id=n.account_id
+                     WHERE s.transaction_id=:payment OR n.transaction_id=:payment"
+                ),
+                rusqlite::named_params! {
+                    ":payment": id,
+                    ":account": account.0,
+                    ":target_height": u32::from(target),
+                },
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if unsafe_count > 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            inputs += count;
+            if let Some(owner) = reservation
+                && count > 0
+            {
+                let restored = tx.execute(
+                    &format!(
+                        "UPDATE {kind}s SET lock_expiry_height=?1, lock_owner=?2
+                         WHERE id IN (SELECT {kind}_id FROM {kind}_spends
+                                      WHERE transaction_id=?3)"
+                    ),
+                    (expiry, owner.as_bytes(), id),
+                )?;
+                if restored != count {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+            }
+        }
+        if inputs == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "DELETE FROM tx_retrieval_queue WHERE txid=?",
+            [send.0.as_ref()],
+        )?;
+        tx.execute("DELETE FROM transactions WHERE id_tx=?", [id])?;
+        Ok(())
+    }
+}
+
 /// Removes the extension authorizer from a connection when dropped, ensuring the wallet's
 /// own statements are never subject to it (including when an extension statement fails).
 struct AuthorizerGuard<'conn> {
