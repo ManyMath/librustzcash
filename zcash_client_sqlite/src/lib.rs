@@ -816,6 +816,86 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
 }
 
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Check a previously stored payment for rebroadcast against the scanned chain.
+    /// The caller checks expiry, network upgrade and the scanned tip separately.
+    ///
+    /// Ordinary input selection excludes even this transaction's own unconfirmed
+    /// spends. Start from its spend links instead. Truncation preserves those links
+    /// but can unmine funding, and a Sapling note at a new position has a new
+    /// nullifier. Recheck each real input without mistaking dummy spends for notes.
+    #[cfg(all(feature = "orchard", feature = "transparent-inputs"))]
+    pub fn has_replayable_inputs(
+        &self,
+        account: AccountUuid,
+        tx: &Transaction,
+        target: TargetHeight,
+    ) -> Result<bool, SqliteClientError> {
+        use zcash_client_backend::data_api::ll::TxMeta;
+
+        let mut outpoints: HashSet<_> = tx.transparent_spends().cloned().collect();
+        let sapling = tx.sapling_spent_note_nullifiers().map(|nf| nf.0);
+        let orchard = tx.orchard_spent_note_nullifiers().map(|nf| nf.to_bytes());
+        let ironwood = tx.ironwood_spent_note_nullifiers().map(|nf| nf.to_bytes());
+        let mut found = false;
+        let conflict = wallet::common::tx_unexpired_condition(&self.params, "other");
+        for (kind, mut nullifiers) in [
+            ("transparent_received_output", None),
+            (
+                "sapling_received_note",
+                Some(sapling.collect::<HashSet<_>>()),
+            ),
+            ("orchard_received_note", Some(orchard.collect())),
+            ("ironwood_received_note", Some(ironwood.collect())),
+        ] {
+            let (identity, mature) = if nullifiers.is_some() {
+                ("n.nf, NULL", "1".to_owned())
+            } else {
+                (
+                    "funding.txid, n.output_index",
+                    wallet::transparent::excluding_immature_coinbase_outputs("funding"),
+                )
+            };
+            let mut statement = self.conn.borrow().prepare(&format!(
+                "SELECT {identity}, n.lock_expiry_height,
+                   a.uuid = :account AND payment.mined_height IS NULL
+                   AND funding.mined_height IS NOT NULL
+                   AND funding.mined_height < :target_height AND ({mature})
+                   AND NOT EXISTS (
+                       SELECT 1 FROM {kind}_spends sibling
+                       JOIN transactions other ON other.id_tx = sibling.transaction_id
+                       WHERE sibling.{kind}_id = n.id AND other.id_tx <> payment.id_tx
+                         AND ({conflict})
+                   )
+                 FROM transactions payment
+                 JOIN {kind}_spends s ON s.transaction_id = payment.id_tx
+                 JOIN {kind}s n ON n.id = s.{kind}_id
+                 JOIN accounts a ON a.id = n.account_id
+                 JOIN transactions funding ON funding.id_tx = n.transaction_id
+                 WHERE payment.txid = :txid"
+            ))?;
+            let mut rows = statement.query(rusqlite::named_params! {
+                ":txid": tx.txid().as_ref(),
+                ":account": account.0,
+                ":target_height": u32::from(target),
+            })?;
+            while let Some(row) = rows.next()? {
+                if !row.get::<_, bool>(3)? || wallet::locking::is_locked_at(row.get(2)?, target) {
+                    return Ok(false);
+                }
+                let id: [u8; 32] = row.get(0)?;
+                let matches = match &mut nullifiers {
+                    Some(nfs) => nfs.remove(&id),
+                    None => outpoints.remove(&OutPoint::new(id, row.get(1)?)),
+                };
+                if !matches {
+                    return Ok(false);
+                }
+                found = true;
+            }
+        }
+        Ok(found && outpoints.is_empty())
+    }
+
     /// The anchor-retention policy this wallet applies when it scans: the policy that its
     /// [`WalletWrite::put_blocks`] passes to `put_blocks`, which a store that maintains this
     /// wallet's note commitment trees by other means must apply as well, so that both retain
