@@ -1817,7 +1817,7 @@ fn source_tree_probe_heights(
 /// Replace `account_id`'s migration in the tables named by `t` with `state` (deletes that account's
 /// existing migration and its children first, if any). Runs inside the caller's transaction so the
 /// replacement is atomic.
-fn replace_migration(
+pub(super) fn replace_migration(
     tx: &rusqlite::Transaction,
     t: &Tables,
     account_id: AccountRef,
