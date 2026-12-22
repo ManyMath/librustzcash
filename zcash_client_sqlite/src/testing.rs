@@ -41,6 +41,8 @@ pub mod db;
 // dependencies (proptest, incrementalmerkletree-testing) out of the `test-dependencies` build.
 #[cfg(test)]
 pub(crate) mod pool;
+#[cfg(test)]
+pub(crate) mod sent_payment;
 
 /// An in-memory compact-block cache backed by a temporary [`BlockDb`], implementing the
 /// `zcash_client_backend` testing framework's [`TestCache`].

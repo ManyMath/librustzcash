@@ -702,6 +702,27 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
 }
 
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Finds the received note that has the given nullifier, and the account that received it.
+    ///
+    /// Unlike input selection, this also finds a note that is locked, spent, unmined, or of low
+    /// value. Use [`InputSource::get_spendable_note`] to determine whether the note is spendable.
+    ///
+    /// Returns `None` if no note in `pool` has the nullifier, as far as the wallet knows. The
+    /// wallet learns the nullifier of a Sapling note only when it scans the block of the note. A
+    /// reorganization that moves a Sapling note in the note commitment tree changes its nullifier.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteClientError::UnsupportedPoolType`] if the feature flag of `pool` is not enabled.
+    /// - [`SqliteClientError::DbError`] if an underlying SQLite operation fails.
+    pub fn note_id_for_nullifier(
+        &self,
+        pool: ShieldedPool,
+        nf: [u8; 32],
+    ) -> Result<Option<(AccountUuid, NoteId)>, SqliteClientError> {
+        wallet::common::note_id_for_nullifier(self.conn.borrow(), pool, nf)
+    }
+
     /// The anchor-retention policy this wallet applies when it scans: the policy that its
     /// [`WalletWrite::put_blocks`] passes to `put_blocks`, which a store that maintains this
     /// wallet's note commitment trees by other means must apply as well, so that both retain
