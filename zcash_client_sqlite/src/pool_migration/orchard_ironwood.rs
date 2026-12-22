@@ -376,6 +376,30 @@ impl<C: Borrow<Connection>, P, CL> PoolMigrationRead for PoolMigrations<C, P, CL
     }
 }
 
+impl<P, CL, R> crate::WalletDb<crate::SqlTransaction<'_>, P, CL, R> {
+    /// Update an existing Orchard migration in the wallet transaction that
+    /// acquires its proof locks or records the result of a submission.
+    /// Refuse stale updates after cancellation or supersession.
+    pub fn replace_orchard_migration(
+        &mut self,
+        account: AccountUuid,
+        migration: crate::pool_migration::MigrationUuid,
+        state: &MigrationState,
+    ) -> Result<(), Error> {
+        let tx = self.conn.0;
+        let account_id =
+            crate::wallet::get_account_ref(tx, account).map_err(|e| Error::Wallet(Box::new(e)))?;
+        let current = Store::new(&**tx, &TABLES, account_id).list_migrations()?;
+        if !current
+            .iter()
+            .any(|m| m.id() == migration && !m.status().is_terminal())
+        {
+            return Err(Error::Corrupt("migration is no longer active"));
+        }
+        store::replace_migration(tx, &TABLES, account_id, state)
+    }
+}
+
 impl<C, P, CL> PoolMigrationWrite for PoolMigrations<C, P, CL>
 where
     C: BorrowMut<Connection>,
