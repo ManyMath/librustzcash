@@ -1249,12 +1249,74 @@ fn broadcast_persists_the_finalized_transaction_to_the_wallet() {
         .execute_batch("ALTER TABLE sent_notes_hidden RENAME TO sent_notes")
         .expect("restores the sent-notes table");
 
-    // SUCCESS SIDE: one atomic step records the wallet-side half and returns the transaction.
+    // An error after the caller's extension write rolls back that write with the wallet's record.
+    run.st
+        .wallet_mut()
+        .conn_mut()
+        .execute_batch("CREATE TABLE ext_broadcasts (txid BLOB NOT NULL, raw BLOB NOT NULL)")
+        .expect("creates the extension table");
+    let persist = |ext: &zcash_client_sqlite::ExtensionTransaction<'_>, tx: &Transaction| {
+        let mut raw = vec![];
+        tx.write(&mut raw).expect("a transaction serializes");
+        ext.execute(
+            "INSERT INTO ext_broadcasts (txid, raw) VALUES (?1, ?2)",
+            (tx.txid().as_ref(), raw),
+        )
+    };
+    let refused = run.store().take_transaction_for_broadcast_with_extension(
+        UnwrapErr(SysRng),
+        &committed.state,
+        transfer_id,
+        |ext, tx| {
+            persist(ext, tx)?;
+            Err(rusqlite::Error::QueryReturnedNoRows.into())
+        },
+    );
+    assert!(refused.is_err(), "the caller's error is returned");
+    let stored_broadcasts = |run: &mut Run| -> i64 {
+        run.st
+            .wallet_mut()
+            .conn_mut()
+            .query_row("SELECT COUNT(*) FROM ext_broadcasts", [], |row| row.get(0))
+            .expect("counts the stored broadcasts")
+    };
+    assert_eq!(stored_broadcasts(&mut run), 0);
+    assert!(
+        run.st
+            .wallet()
+            .get_transaction(txid)
+            .expect("queries the wallet")
+            .is_none(),
+        "no wallet transaction record survives the rollback",
+    );
+
+    // SUCCESS SIDE: one atomic step records the wallet-side half, the caller's copy of the bytes,
+    // and returns the transaction.
     let extracted = run
         .store()
-        .take_transaction_for_broadcast(UnwrapErr(SysRng), &committed.state, transfer_id)
+        .take_transaction_for_broadcast_with_extension(
+            UnwrapErr(SysRng),
+            &committed.state,
+            transfer_id,
+            |ext, tx| persist(ext, tx).map(|_| ()).map_err(Into::into),
+        )
         .expect("finalizes, records, and returns the broadcastable transaction");
     assert_eq!(extracted.txid(), txid);
+    let mut extracted_raw = vec![];
+    extracted
+        .write(&mut extracted_raw)
+        .expect("a transaction serializes");
+    let stored_raw: Vec<u8> = run
+        .st
+        .wallet_mut()
+        .conn_mut()
+        .query_row(
+            "SELECT raw FROM ext_broadcasts WHERE txid = ?1",
+            [txid.as_ref()],
+            |row| row.get(0),
+        )
+        .expect("the bytes were stored with the record");
+    assert_eq!(stored_raw, extracted_raw);
 
     // The wallet holds the raw finalized transaction under the txid the engine derived at build
     // time, with its Ironwood crossing bundle intact.
@@ -1340,7 +1402,7 @@ fn broadcast_persists_the_finalized_transaction_to_the_wallet() {
 
     // RE-ENTRY: a consumer that crashed between obtaining the bytes and submitting them left the
     // transaction `Proved`, so the drive loop offers its broadcast again and it arrives back
-    // here. The same bytes come out, and the record it left is neither duplicated nor disturbed.
+    // here. The same txid comes out, and the record it left is neither duplicated nor disturbed.
     let sent_note_count = |run: &mut Run| -> i64 {
         run.st
             .wallet_mut()
