@@ -702,6 +702,45 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
 }
 
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Returns whether the inputs of a stored payment permit the payment to be sent again, as far
+    /// as the wallet has scanned the chain.
+    ///
+    /// Input selection cannot answer this, because it excludes the outputs that the payment itself
+    /// spends. This requires that every input of the payment:
+    ///
+    /// - is recorded in the wallet as spent by the payment, and belongs to `account`;
+    /// - was received in a transaction that is mined below `target_height`, and is not an immature
+    ///   coinbase output;
+    /// - is not locked, and is not spent by another transaction that is mined or unexpired.
+    ///
+    /// Orchard and Ironwood bundles can contain dummy spends. A spend that matches no note of the
+    /// wallet is taken to be a dummy if the payment has another input.
+    ///
+    /// Returns `false` if the payment is mined, or is not stored in the wallet.
+    ///
+    /// This does not check that the payment is valid. In particular, the caller must check the
+    /// expiry height and the consensus branch of the payment, and that the wallet has scanned to
+    /// the chain tip. A reorganization can also remove the anchor of a shielded spend from the
+    /// chain while the inputs remain; this does not detect that.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteClientError::DbError`] if an underlying SQLite operation fails.
+    pub fn has_replayable_inputs(
+        &self,
+        account: AccountUuid,
+        tx: &Transaction,
+        target_height: TargetHeight,
+    ) -> Result<bool, SqliteClientError> {
+        wallet::replay::has_replayable_inputs(
+            self.conn.borrow(),
+            &self.params,
+            account,
+            tx,
+            target_height,
+        )
+    }
+
     /// The anchor-retention policy this wallet applies when it scans: the policy that its
     /// [`WalletWrite::put_blocks`] passes to `put_blocks`, which a store that maintains this
     /// wallet's note commitment trees by other means must apply as well, so that both retain

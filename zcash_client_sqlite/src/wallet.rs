@@ -204,6 +204,7 @@ pub mod init;
 pub(crate) mod locking;
 #[cfg(feature = "orchard")]
 pub(crate) mod orchard;
+pub(crate) mod replay;
 pub(crate) mod sapling;
 pub(crate) mod scanning;
 #[cfg(feature = "transparent-inputs")]
