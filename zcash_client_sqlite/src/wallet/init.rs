@@ -266,6 +266,9 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         SqliteClientError::AccountUnknown => {
             unreachable!("all accounts are known in migration context")
         }
+        e @ (SqliteClientError::TransactionKnown(_) | SqliteClientError::AbandonRefused(..)) => {
+            WalletMigrationError::Other(Box::new(e))
+        }
         SqliteClientError::UnknownZip32Derivation => {
             unreachable!("we don't call methods that require operating on imported accounts")
         }

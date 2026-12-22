@@ -120,7 +120,7 @@ use zcash_protocol::{
 use zip32::{DiversifierIndex, fingerprint::SeedFingerprint};
 
 use crate::{
-    error::{PutBlocksTransactionError, SqliteClientError},
+    error::{AbandonRefusal, PutBlocksTransactionError, SqliteClientError},
     wallet::{chain_tip_height, commitment_tree::SqliteShardStore},
 };
 use wallet::{
@@ -508,6 +508,87 @@ const EXTENSION_SCHEMA_PREFIX: &str = "ext_";
 /// [`WalletMigrator::with_external_migrations`]: crate::wallet::init::WalletMigrator::with_external_migrations
 pub struct ExtensionTransaction<'conn> {
     conn: &'conn rusqlite::Connection,
+}
+
+/// Evidence that the wallet had no record of a transaction before the database transaction that
+/// stored it as a payment.
+///
+/// It is not persisted, so a payment that was stored before a restart cannot be revoked. It does
+/// not identify the connection that it came from; see [`WalletDb::abandon_initial_send`].
+#[derive(Debug)]
+#[must_use]
+pub struct InitialSend(TxId);
+
+impl ExtensionTransaction<'_> {
+    /// Establishes that the wallet has no record of the transaction, so that the payment that the
+    /// caller is about to store can be revoked with [`WalletDb::abandon_initial_send`].
+    ///
+    /// Call this in the database transaction that stores the payment, before storing it.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteClientError::TransactionKnown`] if the wallet already has a record of the
+    ///   transaction, which may therefore have been sent before.
+    /// - [`SqliteClientError::DbError`] if an underlying SQLite operation fails.
+    pub fn initial_send(&self, txid: TxId) -> Result<InitialSend, SqliteClientError> {
+        if wallet::initial_send::is_transaction_known(self.conn, txid)? {
+            Err(SqliteClientError::TransactionKnown(txid))
+        } else {
+            Ok(InitialSend(txid))
+        }
+    }
+}
+
+impl<P: consensus::Parameters, CL, R> WalletDb<SqlTransaction<'_>, P, CL, R> {
+    /// Deletes a stored payment that was certainly never sent, and makes its inputs spendable
+    /// again.
+    ///
+    /// The caller must know that no part of the payment left the device. A timeout, or a refusal
+    /// by a node, does not establish that.
+    ///
+    /// The caller must hold one connection in exclusive locking mode from the commit that stored
+    /// the payment until this call, and must read `changes` from that connection directly after
+    /// that commit. This checks the locking mode and the change counter as they are now. It cannot
+    /// detect that the connection was replaced or was not exclusive in the meantime.
+    ///
+    /// The operation is atomic if the enclosing database transaction is rolled back when this
+    /// returns an error, as [`WalletDb::transactionally_with_extension`] does. It must be the
+    /// first write of that transaction.
+    ///
+    /// # Parameters
+    /// - `send`: the result of [`ExtensionTransaction::initial_send`] for the payment.
+    /// - `account`: the account that owns every input of the payment.
+    /// - `raw`: the encoding of the payment that the wallet stored.
+    /// - `changes`: the value of [`rusqlite::Connection::total_changes`] directly after the commit
+    ///   that stored the payment.
+    /// - `reservation`: the owner for which the inputs are locked again, until the expiry height
+    ///   of the payment. The inputs are left unlocked if this is `None`.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteClientError::AbandonRefused`] if the wallet cannot establish that the payment is
+    ///   safe to delete. The [`AbandonRefusal`] gives the reason.
+    /// - [`SqliteClientError::ChainHeightUnknown`] if the wallet has no chain tip.
+    /// - [`SqliteClientError::DbError`] if an underlying SQLite operation fails.
+    ///
+    /// [`AbandonRefusal`]: crate::error::AbandonRefusal
+    pub fn abandon_initial_send(
+        &mut self,
+        send: InitialSend,
+        account: AccountUuid,
+        raw: &[u8],
+        changes: u64,
+        reservation: Option<LockOwner>,
+    ) -> Result<(), SqliteClientError> {
+        let InitialSend(txid) = send;
+        if self.conn.0.total_changes() != changes {
+            return Err(SqliteClientError::AbandonRefused(
+                txid,
+                AbandonRefusal::WalletChanged,
+            ));
+        }
+        wallet::initial_send::abandon(self.conn.0, &self.params, txid, account, raw, reservation)
+    }
 }
 
 /// Removes the extension authorizer from a connection when dropped, ensuring the wallet's

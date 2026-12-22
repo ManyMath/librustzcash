@@ -131,6 +131,12 @@ pub enum SqliteClientError {
     /// The account for which information was requested does not belong to the wallet.
     AccountUnknown,
 
+    /// The wallet already has a record of a transaction that was expected to be new.
+    TransactionKnown(TxId),
+
+    /// The wallet did not delete a stored payment, for the given reason.
+    AbandonRefused(TxId, AbandonRefusal),
+
     /// The account being added collides with an existing account in the wallet with the given ID.
     /// The collision can be on the seed and ZIP-32 account index, or a shared IVK component.
     AccountCollision(AccountUuid),
@@ -525,6 +531,47 @@ impl fmt::Display for BackendError {
     }
 }
 
+/// The reason for which the wallet does not delete a stored payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AbandonRefusal {
+    /// The connection wrote to the database after the payment was stored.
+    WalletChanged,
+    /// The connection is not in exclusive locking mode, so another connection may have written to
+    /// the database.
+    ConnectionNotExclusive,
+    /// The connection does not enforce foreign keys.
+    ForeignKeysNotEnforced,
+    /// The wallet holds no unmined payment with the given transaction ID and encoding.
+    NotPending,
+    /// The payment spends no output of the wallet.
+    NoWalletInputs,
+    /// Another transaction spends an input or an output of the payment, or an input is locked or
+    /// belongs to another account.
+    InputsNotReleasable,
+}
+
+impl fmt::Display for AbandonRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AbandonRefusal::WalletChanged => {
+                write!(f, "the wallet changed after the payment was stored")
+            }
+            AbandonRefusal::ConnectionNotExclusive => {
+                write!(f, "the connection is not in exclusive locking mode")
+            }
+            AbandonRefusal::ForeignKeysNotEnforced => {
+                write!(f, "the connection does not enforce foreign keys")
+            }
+            AbandonRefusal::NotPending => write!(f, "it is not a stored, unmined payment"),
+            AbandonRefusal::NoWalletInputs => write!(f, "it spends no output of the wallet"),
+            AbandonRefusal::InputsNotReleasable => {
+                write!(f, "its inputs or outputs are otherwise in use")
+            }
+        }
+    }
+}
+
 impl error::Error for SqliteClientError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match &self {
@@ -608,6 +655,12 @@ impl fmt::Display for SqliteClientError {
             ),
             SqliteClientError::AddressGeneration(e) => write!(f, "{e}"),
             SqliteClientError::UnifiedEncoding(e) => write!(f, "{e}"),
+            SqliteClientError::TransactionKnown(txid) => {
+                write!(f, "The wallet already has a record of transaction {txid}")
+            }
+            SqliteClientError::AbandonRefused(txid, refusal) => {
+                write!(f, "The payment {txid} cannot be abandoned: {refusal}")
+            }
             SqliteClientError::AccountUnknown => write!(
                 f,
                 "The account with the given ID does not belong to this wallet."

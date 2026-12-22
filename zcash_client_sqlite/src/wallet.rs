@@ -201,6 +201,7 @@ pub(crate) mod common;
 mod db;
 pub(crate) mod encoding;
 pub mod init;
+pub(crate) mod initial_send;
 pub(crate) mod locking;
 #[cfg(feature = "orchard")]
 pub(crate) mod orchard;
