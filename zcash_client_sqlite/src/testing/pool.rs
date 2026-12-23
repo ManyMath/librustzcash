@@ -351,6 +351,26 @@ pub(crate) fn expired_shielded_funded_tex_transfer_releases_its_ephemeral_addres
 }
 
 #[cfg(feature = "transparent-inputs")]
+pub(crate) fn address_check_releases_the_ephemeral_output_of_an_expired_tex_spend<
+    T: ShieldedPoolTester,
+>() {
+    zcash_client_backend::data_api::testing::pool::address_check_releases_the_ephemeral_output_of_an_expired_tex_spend::<T, _>(
+        TestDbFactory::default(),
+        BlockCache::new(),
+    )
+}
+
+#[cfg(feature = "spend-index")]
+pub(crate) fn output_check_releases_the_ephemeral_output_of_an_expired_tex_spend<
+    T: ShieldedPoolTester,
+>() {
+    zcash_client_backend::data_api::testing::pool::output_check_releases_the_ephemeral_output_of_an_expired_tex_spend::<T, _>(
+        TestDbFactory::default(),
+        BlockCache::new(),
+    )
+}
+
+#[cfg(feature = "transparent-inputs")]
 pub(crate) fn absence_observed_on_a_discarded_chain_does_not_release_an_ephemeral_address<
     T: ShieldedPoolTester,
 >() {

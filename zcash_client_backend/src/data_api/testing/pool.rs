@@ -121,7 +121,7 @@ use {
     crate::{
         data_api::{
             CoinbaseFilter, OutputOfSentTx, TransactionDataRequest, TransactionExpiry,
-            TransactionStatus,
+            TransactionStatus, TransactionsInvolvingAddress,
             wallet::{SpendingKeys, input_selection::TransparentSpendPolicy},
         },
         fees::ChangeValue,
@@ -4059,6 +4059,132 @@ pub fn expired_shielded_funded_tex_transfer_releases_its_ephemeral_address<
         .reserve_next_n_ephemeral_addresses(account_id, 1, TransactionExpiry::NEVER)
         .unwrap();
     assert_eq!(again[0].1.address_index(), Some(ephemeral_index));
+}
+
+/// Tests that the wallet releases the ephemeral output of a ZIP 320 transfer, whose second
+/// transaction expired unmined, once it has observed the output to be unspent above the expiry
+/// height, and not before.
+///
+/// `observe_unspent` notifies the wallet that the given output was unspent through the given
+/// height. It also receives the request to check the ephemeral address that the wallet emits at
+/// that height.
+#[cfg(feature = "transparent-inputs")]
+fn expired_tex_spend_releases_its_ephemeral_output<T: ShieldedPoolTester, Dsf>(
+    ds_factory: Dsf,
+    cache: impl TestCache,
+    observe_unspent: impl Fn(&mut Dsf::DataStore, TransactionsInvolvingAddress, OutPoint, BlockHeight),
+) where
+    Dsf: DataStoreFactory,
+{
+    let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache).build::<T>();
+    let (txids, _, expiry) = send_unmined_shielded_funded_tex_transfer::<T, Dsf>(&mut st);
+    let spend = st
+        .wallet()
+        .get_transaction(*txids.last())
+        .unwrap()
+        .expect("the wallet stores the transaction it sent");
+    let ephemeral_outpoint = spend
+        .transparent_bundle()
+        .expect("the second transaction spends the ephemeral output")
+        .vin()[0]
+        .prevout()
+        .clone();
+
+    // Only the first transaction of the transfer is mined.
+    let (transfer_height, _) = st.generate_next_block_including(*txids.first());
+    st.scan_cached_blocks(transfer_height, 1);
+    let ephemeral_output = st
+        .wallet()
+        .get_transparent_output(&ephemeral_outpoint, None)
+        .unwrap()
+        .expect("the wallet stores the output it created");
+
+    for (observed_height, exp_value) in
+        [(expiry, None), (expiry + 1, Some(ephemeral_output.value()))]
+    {
+        let first_height = st.latest_cached_block().unwrap().height() + 1;
+        let block_count = usize::try_from(observed_height + 1 - first_height).unwrap();
+        for _ in 0..block_count {
+            st.generate_empty_block();
+        }
+        st.scan_cached_blocks(first_height, block_count);
+
+        let request = st
+            .wallet()
+            .transaction_data_requests()
+            .unwrap()
+            .into_iter()
+            .find_map(|request| match request {
+                TransactionDataRequest::TransactionsInvolvingAddress(request)
+                    if request.address() == ephemeral_output.recipient() =>
+                {
+                    Some(request)
+                }
+                _ => None,
+            })
+            .expect("the wallet requests a check of the ephemeral address");
+        observe_unspent(
+            st.wallet_mut(),
+            request,
+            ephemeral_outpoint.clone(),
+            observed_height,
+        );
+
+        let unspent = st
+            .wallet()
+            .get_unspent_transparent_output(
+                &ephemeral_outpoint,
+                TargetHeight::from(observed_height + 1),
+            )
+            .unwrap();
+        assert_eq!(unspent.map(|output| output.value()), exp_value);
+    }
+}
+
+/// Tests that a check of its address releases the ephemeral output of a ZIP 320 transfer whose
+/// second transaction expired unmined.
+#[cfg(feature = "transparent-inputs")]
+pub fn address_check_releases_the_ephemeral_output_of_an_expired_tex_spend<
+    T: ShieldedPoolTester,
+    Dsf,
+>(
+    ds_factory: Dsf,
+    cache: impl TestCache,
+) where
+    Dsf: DataStoreFactory,
+{
+    expired_tex_spend_releases_its_ephemeral_output::<T, Dsf>(
+        ds_factory,
+        cache,
+        |wallet, request, _, observed_height| {
+            wallet
+                .notify_address_checked(request, observed_height)
+                .unwrap()
+        },
+    )
+}
+
+/// Tests that a check of the output itself releases the ephemeral output of a ZIP 320 transfer
+/// whose second transaction expired unmined.
+#[cfg(feature = "spend-index")]
+pub fn output_check_releases_the_ephemeral_output_of_an_expired_tex_spend<
+    T: ShieldedPoolTester,
+    Dsf,
+>(
+    ds_factory: Dsf,
+    cache: impl TestCache,
+) where
+    Dsf: DataStoreFactory,
+{
+    expired_tex_spend_releases_its_ephemeral_output::<T, Dsf>(
+        ds_factory,
+        cache,
+        |wallet, _, outpoint, observed_height| {
+            wallet
+                .notify_output_verified_unspent(outpoint, observed_height)
+                .unwrap()
+        },
+    )
 }
 
 /// Tests that an observation of absence made on blocks that a reorg discards does not release

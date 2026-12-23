@@ -646,6 +646,22 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(feature = "transparent-inputs")]
+    fn address_check_releases_the_ephemeral_output_of_an_expired_tex_spend() {
+        testing::pool::address_check_releases_the_ephemeral_output_of_an_expired_tex_spend::<
+            SaplingPoolTester,
+        >()
+    }
+
+    #[test]
+    #[cfg(feature = "spend-index")]
+    fn output_check_releases_the_ephemeral_output_of_an_expired_tex_spend() {
+        testing::pool::output_check_releases_the_ephemeral_output_of_an_expired_tex_spend::<
+            SaplingPoolTester,
+        >()
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
     fn absence_observed_on_a_discarded_chain_does_not_release_an_ephemeral_address() {
         testing::pool::absence_observed_on_a_discarded_chain_does_not_release_an_ephemeral_address::<
             SaplingPoolTester,
