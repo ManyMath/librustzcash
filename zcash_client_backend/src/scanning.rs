@@ -33,7 +33,7 @@ use crate::{
 };
 
 #[cfg(feature = "transparent-inputs")]
-use crate::wallet::WalletTransparentSpend;
+use crate::wallet::{WalletTransparentOutput, WalletTransparentSpend};
 
 #[cfg(feature = "orchard")]
 use orchard::note_encryption::OrchardDomain;
@@ -693,33 +693,22 @@ impl<AccountId> SpendIdentifiers<AccountId> {
 impl<AccountId: Copy> SpendIdentifiers<AccountId> {
     /// Updates this set of spend identifiers based on the results of scanning a block.
     ///
-    /// The shielded nullifiers are updated as by [`Nullifiers::update_with`]. Likewise, the
-    /// outpoints of transparent outputs the wallet spent in this block are removed, and those
-    /// of the transparent outputs it received are added, so that their spends are detected in
-    /// subsequent blocks.
+    /// The shielded nullifiers are updated as by [`Nullifiers::update_with`]. The outpoints of
+    /// the transparent outputs the wallet received in this block are added, so that their spends
+    /// are detected in subsequent blocks. Those of the transparent outputs it spent, which can
+    /// include outputs received in this block, are then removed.
     pub fn update_with(&mut self, scanned_block: &ScannedBlock<AccountId>) {
         self.shielded.update_with(scanned_block);
 
         #[cfg(feature = "transparent-inputs")]
         {
-            for spend in scanned_block
-                .transactions()
-                .iter()
-                .flat_map(|tx| tx.transparent_spends())
-            {
+            let transactions = scanned_block.transactions();
+            let received = transactions.iter().flat_map(|tx| tx.transparent_outputs());
+            self.transparent.extend(received_outpoints(received));
+
+            for spend in transactions.iter().flat_map(|tx| tx.transparent_spends()) {
                 self.transparent.remove(spend.outpoint());
             }
-
-            self.transparent.extend(
-                scanned_block
-                    .transactions()
-                    .iter()
-                    .flat_map(|tx| tx.transparent_outputs())
-                    .filter_map(|out| {
-                        out.recipient_account()
-                            .map(|account_id| (out.outpoint().clone(), *account_id))
-                    }),
-            );
         }
     }
 }
@@ -1108,9 +1097,26 @@ where
     (found_spent, unlinked_nullifiers)
 }
 
-/// Partitions a transaction's transparent inputs into those that spend an output the wallet is
-/// tracking and those that do not, returning the wallet's spends alongside the prevouts of the
-/// remaining inputs.
+/// Returns the outpoint and the recipient account of each of the given outputs that pays an
+/// account of the wallet.
+#[cfg(feature = "transparent-inputs")]
+fn received_outpoints<'a, AccountId: Copy + 'a>(
+    outputs: impl IntoIterator<Item = &'a WalletTransparentOutput<AccountId>>,
+) -> impl Iterator<Item = (OutPoint, AccountId)> {
+    outputs.into_iter().filter_map(|output| {
+        output
+            .recipient_account()
+            .map(|account_id| (output.outpoint().clone(), *account_id))
+    })
+}
+
+/// Partitions a transaction's transparent inputs into those that spend an output of the wallet
+/// and those that do not, returning the wallet's spends alongside the prevouts of the remaining
+/// inputs.
+///
+/// The outputs of the wallet are those in `tracked`, which it knew of before this block, and
+/// those in `received_in_block`, which earlier transactions of this block created. Unlike a
+/// shielded note, a transparent output can be spent in the block that creates it.
 ///
 /// The unmatched prevouts are not known to be unrelated to the wallet: an input spending an output
 /// created in a block range the wallet has not yet scanned cannot be recognized here, because the
@@ -1123,12 +1129,17 @@ where
 fn find_transparent_spends<AccountId: Copy>(
     prevouts: impl IntoIterator<Item = OutPoint>,
     tracked: &HashMap<OutPoint, AccountId>,
+    received_in_block: &HashMap<OutPoint, AccountId>,
 ) -> (Vec<WalletTransparentSpend<AccountId>>, Vec<OutPoint>) {
     let mut found_spent = vec![];
     let mut unlinked_prevouts = vec![];
 
     for (index, prevout) in prevouts.into_iter().enumerate() {
-        match tracked.get(&prevout) {
+        let account_id = tracked
+            .get(&prevout)
+            .or_else(|| received_in_block.get(&prevout));
+
+        match account_id {
             Some(account_id) => found_spent.push(WalletTransparentSpend::from_parts(
                 index,
                 prevout,

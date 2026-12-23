@@ -23,7 +23,7 @@ use super::{
 };
 
 #[cfg(feature = "transparent-inputs")]
-use super::find_transparent_spends;
+use super::{find_transparent_spends, received_outpoints};
 
 #[doc(inline)]
 pub use super::ScanBlockError;
@@ -471,6 +471,8 @@ where
 
     #[cfg(feature = "transparent-inputs")]
     let mut transparent_spend_map = Vec::with_capacity(vtx.len());
+    #[cfg(feature = "transparent-inputs")]
+    let mut received_in_block = HashMap::new();
 
     for (tx_index, batch) in vtx.into_iter().enumerate() {
         let BatchResult {
@@ -542,7 +544,11 @@ where
             .transparent_bundle()
             .filter(|_| !is_coinbase(&tx))
             .map(|bundle| {
-                find_transparent_spends(bundle.prevouts().cloned(), spend_ids.transparent())
+                find_transparent_spends(
+                    bundle.prevouts().cloned(),
+                    spend_ids.transparent(),
+                    &received_in_block,
+                )
             })
             .unwrap_or_default();
 
@@ -584,6 +590,9 @@ where
             &find_account_for_address,
         )
         .map_err(ScanBlockError::AddressLookup)?;
+
+        #[cfg(feature = "transparent-inputs")]
+        received_in_block.extend(received_outpoints(&transparent_outputs));
 
         #[cfg(feature = "transparent-inputs")]
         let has_transparent = !(transparent_spends.is_empty() && transparent_outputs.is_empty());

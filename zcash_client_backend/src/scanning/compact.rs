@@ -25,9 +25,10 @@ use crate::{
 
 #[cfg(feature = "transparent-inputs")]
 use {
-    super::find_transparent_spends,
+    super::{find_transparent_spends, received_outpoints},
     crate::wallet::{TransparentAddressObservation, WalletTransparentOutput},
     ::transparent::{address::TransparentAddress, bundle::OutPoint},
+    std::collections::HashMap,
     zcash_keys::keys::transparent::TransparentKeyScope,
 };
 
@@ -326,6 +327,8 @@ where
 
     #[cfg(feature = "transparent-inputs")]
     let mut transparent_spend_map = Vec::with_capacity(block.vtx.len());
+    #[cfg(feature = "transparent-inputs")]
+    let mut received_in_block = HashMap::new();
 
     for tx in block.vtx.into_iter() {
         let txid = tx.txid();
@@ -426,7 +429,7 @@ where
                 })
                 .collect::<Result<Vec<_>, ScanError>>()?;
 
-            find_transparent_spends(prevouts, spend_ids.transparent())
+            find_transparent_spends(prevouts, spend_ids.transparent(), &received_in_block)
         };
 
         #[cfg(feature = "transparent-inputs")]
@@ -618,6 +621,9 @@ where
             }
             (detected, observations)
         };
+
+        #[cfg(feature = "transparent-inputs")]
+        received_in_block.extend(received_outpoints(&transparent_outputs));
 
         #[cfg(feature = "transparent-inputs")]
         let has_transparent = !(transparent_spends.is_empty() && transparent_outputs.is_empty());
