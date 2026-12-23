@@ -3206,13 +3206,44 @@ where
     <DbT as WalletRead>::AccountId:
         ConditionallySelectable + Default + Ord + std::hash::Hash + Send + Sync + 'static,
 {
+    let payment = fake_transparent_payment_tx(lock_time, vin, value, taddr);
+    let outpoint = OutPoint::new(payment.txid().into(), 0);
+    let scanned = scan_transparent_block(wallet, network, account_id, height, vec![payment]);
+
+    // The scanner must have detected the payment, and nothing from the coinbase.
+    assert_matches!(
+        scanned
+            .transactions()
+            .iter()
+            .flat_map(|wtx| wtx.transparent_outputs())
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [output] if output.outpoint() == &outpoint && output.txout().value() == value
+    );
+
+    (scanned, outpoint)
+}
+
+/// Builds a block at `height` that holds a coinbase transaction and `payments`, and scans it as
+/// [`scan_transparent_payment_block`] does.
+fn scan_transparent_block<DbT>(
+    wallet: &DbT,
+    network: &LocalNetwork,
+    account_id: <DbT as WalletRead>::AccountId,
+    height: BlockHeight,
+    payments: Vec<Transaction>,
+) -> ScannedBlock<<DbT as WalletRead>::AccountId>
+where
+    DbT: WalletRead,
+    <DbT as WalletRead>::Error: std::fmt::Debug,
+    <DbT as WalletRead>::AccountId:
+        ConditionallySelectable + Default + Ord + std::hash::Hash + Send + Sync + 'static,
+{
     /// The block subsidy is immaterial to what is under test; any value the miner may claim
     /// will do.
     const MINER_REWARD: Zatoshis = Zatoshis::const_from_u64(625_000_000);
     const MINER_ADDR: TransparentAddress = TransparentAddress::PublicKeyHash([0xf5; 20]);
 
-    let payment = fake_transparent_payment_tx(lock_time, vin, value, taddr);
-    let outpoint = OutPoint::new(payment.txid().into(), 0);
     let block = Block::from_parts(
         BlockHeaderData {
             version: 4,
@@ -3227,8 +3258,8 @@ where
         .freeze()
         .unwrap(),
         NonEmpty::from((
-            fake_transparent_coinbase_tx(lock_time, MINER_REWARD, &MINER_ADDR),
-            vec![payment],
+            fake_transparent_coinbase_tx(u32::from(height), MINER_REWARD, &MINER_ADDR),
+            payments,
         )),
         height,
     );
@@ -3249,7 +3280,7 @@ where
     let scanning_keys =
         ScanningKeys::from_account_ufvks(wallet.get_unified_full_viewing_keys().unwrap());
     let (header, vtx) = decrypt_block(network, block, &scanning_keys);
-    let scanned = scan_block(
+    scan_block(
         network,
         height,
         &header,
@@ -3263,20 +3294,7 @@ where
                 .map(|meta| meta.map(|m| (account_id, m.source().scope())))
         },
     )
-    .expect("scanning the block succeeds");
-
-    // The scanner must have detected the payment, and nothing from the coinbase.
-    assert_matches!(
-        scanned
-            .transactions()
-            .iter()
-            .flat_map(|wtx| wtx.transparent_outputs())
-            .collect::<Vec<_>>()
-            .as_slice(),
-        [output] if output.outpoint() == &outpoint && output.txout().value() == value
-    );
-
-    (scanned, outpoint)
+    .expect("scanning the block succeeds")
 }
 
 /// Scans a full block containing a transparent output that pays a wallet address, and verifies
@@ -3425,6 +3443,56 @@ where
         Ok(None),
         "the output must be recorded as spent once its spend has been scanned",
     );
+}
+
+/// Scans a full block in which one transaction pays a wallet transparent address and the next
+/// spends the resulting output, and verifies that the spend is detected.
+pub fn scan_full_block_detects_transparent_spend_within_block<DSF>(dsf: DSF)
+where
+    DSF: DataStoreFactory,
+    <<DSF as DataStoreFactory>::DataStore as WalletRead>::AccountId:
+        ConditionallySelectable + Default + Ord + std::hash::Hash + Send + Sync + 'static,
+{
+    /// Not an address of the wallet.
+    const PAYEE_ADDR: TransparentAddress = TransparentAddress::PublicKeyHash([0xf6; 20]);
+
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(dsf)
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+
+    let account = st.test_account().unwrap();
+    let account_id = account.id();
+    let h = account.birthday().height() + 1;
+    let taddr = wallet_taddr(st.wallet(), account_id);
+    let value = Zatoshis::const_from_u64(100000);
+    let network = *st.network();
+
+    st.wallet_mut().update_chain_tip(h).unwrap();
+
+    let payment = fake_transparent_payment_tx(1, &[], value, &taddr);
+    let outpoint = OutPoint::new(payment.txid().into(), 0);
+    let spend = fake_transparent_payment_tx(2, std::slice::from_ref(&outpoint), value, &PAYEE_ADDR);
+    let spend_txid = spend.txid();
+    let scanned =
+        scan_transparent_block(st.wallet(), &network, account_id, h, vec![payment, spend]);
+    st.wallet_mut()
+        .put_blocks(&ChainState::empty(h - 1, BlockHash([0; 32])), vec![scanned])
+        .unwrap();
+
+    assert_matches!(
+        st.wallet().get_transparent_output(&outpoint, None),
+        Ok(Some(utxo)) if utxo.txout().value() == value,
+        "the output must be recorded when the block creating it is scanned",
+    );
+    assert_matches!(
+        st.wallet()
+            .get_unspent_transparent_output(&outpoint, TargetHeight::from(h + 1)),
+        Ok(None),
+        "the output must be recorded as spent by the later transaction of the block",
+    );
+    let history = st.wallet().get_tx_history().unwrap();
+    assert!(history.iter().any(|tx| tx.txid() == spend_txid));
 }
 
 /// Scans a full block that spends a wallet transparent output *before* the block that created it,

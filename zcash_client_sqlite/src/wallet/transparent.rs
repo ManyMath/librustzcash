@@ -5016,6 +5016,13 @@ mod tests {
     }
 
     #[test]
+    fn scan_full_block_detects_transparent_spend_within_block() {
+        zcash_client_backend::data_api::testing::transparent::scan_full_block_detects_transparent_spend_within_block(
+            TestDbFactory::default(),
+        );
+    }
+
+    #[test]
     fn scan_full_block_detects_out_of_order_transparent_spend() {
         zcash_client_backend::data_api::testing::transparent::scan_full_block_detects_out_of_order_transparent_spend(
             TestDbFactory::default(),
