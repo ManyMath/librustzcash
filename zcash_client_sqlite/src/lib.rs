@@ -3201,6 +3201,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     ) -> Result<(), <Self as WalletRead>::Error> {
         wallet::transparent::update_observed_unspent_height_for_outpoint(
             self.conn.0,
+            &self.params,
             &outpoint,
             as_of_height,
         )

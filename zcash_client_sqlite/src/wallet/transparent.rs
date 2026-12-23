@@ -3425,6 +3425,9 @@ pub(crate) fn notify_address_checked<P: consensus::Parameters>(
 /// Sets the max observed unspent height for all unspent transparent outputs received at the given
 /// address to at least the given height (calling this method will not cause the max observed
 /// unspent height to decrease).
+///
+/// An output is unspent if the wallet knows of no transaction that spends it, or only of
+/// transactions that have expired without being mined.
 pub(crate) fn update_observed_unspent_heights<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
@@ -3440,7 +3443,7 @@ pub(crate) fn update_observed_unspent_heights<P: consensus::Parameters>(
         checked_at, addr_str
     );
 
-    let mut stmt_update_observed_unspent = conn.prepare(
+    let mut stmt_update_observed_unspent = conn.prepare(&format!(
         "UPDATE transparent_received_outputs AS tro
          SET max_observed_unspent_height = CASE
             WHEN max_observed_unspent_height IS NULL THEN :checked_at
@@ -3448,15 +3451,15 @@ pub(crate) fn update_observed_unspent_heights<P: consensus::Parameters>(
             ELSE max_observed_unspent_height
          END
          WHERE address = :addr_str
-         AND tro.id NOT IN (
-             SELECT transparent_received_output_id
-             FROM transparent_received_output_spends
-         )",
-    )?;
+         AND tro.id NOT IN ({}) -- the output is unspent",
+        spent_utxos_clause(params),
+    ))?;
 
+    let target_height = TargetHeight::from(checked_at + 1);
     stmt_update_observed_unspent.execute(named_params![
         ":addr_str": addr_str,
-        ":checked_at": u32::from(checked_at)
+        ":checked_at": u32::from(checked_at),
+        ":target_height": u32::from(target_height),
     ])?;
 
     Ok(())
@@ -3467,17 +3470,20 @@ pub(crate) fn update_observed_unspent_heights<P: consensus::Parameters>(
 /// the result of a [`TransactionDataRequest::GetSpendingTx`] check that found the
 /// output unspent.
 ///
+/// An output is unspent under the same condition as for [`update_observed_unspent_heights`].
+///
 /// [`TransactionDataRequest::GetSpendingTx`]: zcash_client_backend::data_api::TransactionDataRequest::GetSpendingTx
 #[cfg(feature = "spend-index")]
-pub(crate) fn update_observed_unspent_height_for_outpoint(
+pub(crate) fn update_observed_unspent_height_for_outpoint<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
+    params: &P,
     outpoint: &OutPoint,
     checked_at: BlockHeight,
 ) -> Result<(), SqliteClientError> {
     let chain_tip_height = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
     let checked_at = std::cmp::min(checked_at, chain_tip_height);
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "UPDATE transparent_received_outputs AS tro
          SET max_observed_unspent_height = CASE
             WHEN max_observed_unspent_height IS NULL THEN :checked_at
@@ -3488,16 +3494,16 @@ pub(crate) fn update_observed_unspent_height_for_outpoint(
          WHERE tro.transaction_id = t.id_tx
          AND t.txid = :txid
          AND tro.output_index = :output_index
-         AND tro.id NOT IN (
-             SELECT transparent_received_output_id
-             FROM transparent_received_output_spends
-         )",
-    )?;
+         AND tro.id NOT IN ({}) -- the output is unspent",
+        spent_utxos_clause(params),
+    ))?;
 
+    let target_height = TargetHeight::from(checked_at + 1);
     stmt.execute(named_params![
         ":txid": outpoint.hash(),
         ":output_index": outpoint.n(),
-        ":checked_at": u32::from(checked_at)
+        ":checked_at": u32::from(checked_at),
+        ":target_height": u32::from(target_height),
     ])?;
 
     Ok(())
@@ -7025,6 +7031,7 @@ mod tests {
         let tx = st.wallet().db().conn.unchecked_transaction().unwrap();
         super::update_observed_unspent_height_for_outpoint(
             &tx,
+            st.network(),
             &OutPoint::new([1u8; 32], 0),
             chain_tip,
         )
