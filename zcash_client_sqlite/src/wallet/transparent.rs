@@ -41,7 +41,7 @@ use zcash_keys::{
         UnifiedIncomingViewingKey,
         transparent::{
             IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
-            gap_limits::{GapLimits, ReconcileOutcome, generate_address_list},
+            gap_limits::{GapLimits, generate_address_list},
             pq::{PqKeyIndex, receiver_output},
             window::{BoundedIndex, SETTLEMENT_DEPTH, Window},
             zip48::P2shFullViewingKey,
@@ -71,6 +71,10 @@ use {
     zcash_script::script::Code,
 };
 
+#[cfg(feature = "zip-48")]
+use zcash_keys::keys::transparent::gap_limits::ReconcileOutcome;
+
+use self::observations::ReconcileScope;
 use super::{
     KeyScope, account_birthday_internal, chain_tip_height,
     encoding::{
@@ -1732,7 +1736,8 @@ pub(crate) fn store_address_range<P: consensus::Parameters>(
 /// and checked in turn. This mirrors [`generate_gap_addresses`], which imposes the same obligation
 /// on every storage backend; the gap start is read afresh each round and must strictly increase
 /// for the next round to run, so the number of rounds is bounded by the finite non-hardened child
-/// index space.
+/// index space. Unlike that function, this one derives only the addresses of a window that the
+/// wallet does not store yet.
 ///
 /// [`WalletWrite::get_next_available_address`]: zcash_client_backend::data_api::WalletWrite::get_next_available_address
 /// [`WalletWrite::get_address_for_index`]: zcash_client_backend::data_api::WalletWrite::get_address_for_index
@@ -1756,29 +1761,39 @@ pub(crate) fn generate_gap_addresses<P: consensus::Parameters>(
         return Ok(());
     }
 
-    let mut highest_used: Option<NonHardenedChildIndex> = None;
+    let mut checked: Option<Window<NonHardenedChildIndex>> = None;
     while let Some(window) = watch_window(conn, account_id, key_scope, gap_limit)? {
-        // Reconciliation reported an address used at or beyond this window start, so the stored
-        // addresses disagree with it. Deriving a window that overlaps the previous one could
-        // repeat forever, so stop here; that window has already been stored and checked.
-        if highest_used.is_some_and(|used| window.start() <= used) {
+        // Reconciliation reported a used address in the previous window, but the window did not
+        // move, so the stored addresses disagree with it. Checking the same window again could
+        // repeat forever, so stop here.
+        if checked.is_some_and(|previous| window.start() <= previous.start()) {
             break;
         }
 
-        let address_list = generate_address_list(
-            &account.uivk(),
-            account.ufvk(),
-            key_scope,
-            request,
-            window.indices(),
-            require_key,
-        )?;
-        store_address_range(conn, params, account_id, key_scope, address_list.clone())?;
-
-        match observations::reconcile_address_range(conn, params, gap_limits, &address_list)? {
-            ReconcileOutcome::Unchanged => break,
-            ReconcileOutcome::AddressesUsed(highest) => highest_used = Some(highest),
+        // The wallet calls this for every transparent output that it receives, and the window
+        // seldom moves by more than a few addresses. To derive all of them again would take
+        // longer than the rest of the work for a transaction.
+        let stored = stored_child_indices(conn, account_id, key_scope, window.indices())?;
+        let first_missing = (window.start().index()..=window.last().index())
+            .filter_map(NonHardenedChildIndex::from_index)
+            .find(|index| !stored.contains(index));
+        if let Some(first_missing) = first_missing {
+            let missing = generate_address_list(
+                &account.uivk(),
+                account.ufvk(),
+                key_scope,
+                request,
+                first_missing..=window.last(),
+                require_key,
+            )?;
+            store_address_range(conn, params, account_id, key_scope, missing)?;
         }
+
+        let scope = ReconcileScope::Window(account_id, key_scope, window);
+        if observations::reconcile_observations(conn, params, gap_limits, scope)?.is_empty() {
+            break;
+        }
+        checked = Some(window);
     }
 
     Ok(())
@@ -1795,7 +1810,7 @@ pub(crate) fn reconcile_and_extend_gaps<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
     gap_limits: &GapLimits,
-    scope: observations::ReconcileScope<'_>,
+    scope: ReconcileScope<'_>,
 ) -> Result<(), SqliteClientError> {
     if observations::reconcile_observations(conn, params, gap_limits, scope)?.is_empty() {
         return Ok(());
@@ -1873,7 +1888,9 @@ fn mark_addresses_involved(
             ],
         )?;
 
-        involved.push((account_id, key_scope));
+        if !involved.contains(&(account_id, key_scope)) {
+            involved.push((account_id, key_scope));
+        }
     }
 
     Ok(involved)
