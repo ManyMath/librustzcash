@@ -917,15 +917,25 @@ mod tests {
 
     use std::convert::Infallible;
 
+    #[cfg(any(feature = "orchard", feature = "transparent-inputs"))]
+    use {
+        crate::proto::compact_formats::{ChainMetadata, CompactBlock, CompactTx},
+        proptest::prelude::*,
+    };
+
     #[cfg(feature = "transparent-inputs")]
-    use std::collections::HashMap;
+    use {
+        super::OutPoint,
+        crate::proto::compact_formats::{CompactTxIn, TxOut},
+        std::collections::HashMap,
+        transparent::address::{Script, testing::arb_transparent_addr},
+        zcash_protocol::{testing::arb_txid, value::testing::arb_zatoshis},
+    };
 
     #[cfg(feature = "orchard")]
     use {
         super::{ScanBlockError, ScanError},
-        crate::proto::compact_formats::{
-            ChainMetadata, CompactBlock, CompactOrchardAction, CompactTx,
-        },
+        crate::proto::compact_formats::CompactOrchardAction,
         orchard::{
             keys::Scope,
             note::{ExtractedNoteCommitment, Note, NoteVersion, RandomSeed, Rho},
@@ -936,7 +946,6 @@ mod tests {
             group::ff::{Field, PrimeField},
             pallas,
         },
-        proptest::prelude::*,
         rand::rngs::SysRng,
         rand_core::{Rng, UnwrapErr},
         zcash_note_encryption::Domain,
@@ -1397,5 +1406,78 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    proptest! {
+        /// Each transaction of the block after the first spends the output that the transaction
+        /// before it paid to the wallet.
+        #[test]
+        fn scan_block_detects_transparent_spends_within_a_block(
+            exp_funding in arb_txid(),
+            txids in prop::collection::btree_set(arb_txid(), 2..6),
+            recipient in arb_transparent_addr(),
+            value in arb_zatoshis(),
+        ) {
+            let account = AccountId::ZERO;
+            let outpoints = std::iter::once(&exp_funding)
+                .chain(&txids)
+                .map(|txid| OutPoint::new((*txid).into(), 0))
+                .collect::<Vec<_>>();
+            let vout = vec![TxOut {
+                value: value.into_u64(),
+                script_pub_key: Script::from(recipient.script()).0.0,
+            }];
+            let payments = outpoints.windows(2).zip(1..).map(|(outpoints, index)| CompactTx {
+                index,
+                txid: outpoints[1].hash().to_vec(),
+                vin: vec![CompactTxIn {
+                    prevout_txid: outpoints[0].hash().to_vec(),
+                    prevout_index: outpoints[0].n(),
+                }],
+                vout: vout.clone(),
+                ..Default::default()
+            });
+            let block = CompactBlock {
+                height: 1,
+                hash: vec![1; 32],
+                prev_hash: vec![0; 32],
+                chain_metadata: Some(ChainMetadata::default()),
+                vtx: payments.collect(),
+                ..Default::default()
+            };
+
+            let scanned_block = scan_block(
+                &Network::TestNetwork,
+                block,
+                &ScanningKeys::<AccountId, Infallible>::empty(),
+                &SpendIdentifiers::empty(),
+                None,
+                |addr| Ok::<_, Infallible>((*addr == recipient).then_some((account, None))),
+            )
+            .unwrap();
+            let mut spend_ids = SpendIdentifiers::empty();
+            spend_ids.update_with(&scanned_block);
+
+            let spent = scanned_block
+                .transactions()
+                .iter()
+                .flat_map(|tx| tx.transparent_spends())
+                .map(|spend| spend.outpoint())
+                .collect::<Vec<_>>();
+            let unlinked = scanned_block
+                .transparent_spend_map()
+                .iter()
+                .flat_map(|(_, _, prevouts)| prevouts)
+                .collect::<Vec<_>>();
+            let (exp_unlinked, own) = outpoints.split_first().unwrap();
+            let (exp_unspent, exp_spent) = own.split_last().unwrap();
+            prop_assert_eq!(spent, exp_spent.iter().collect::<Vec<_>>());
+            prop_assert_eq!(unlinked, vec![exp_unlinked]);
+            prop_assert_eq!(
+                spend_ids.transparent(),
+                &HashMap::from([(exp_unspent.clone(), account)])
+            );
+        }
     }
 }
