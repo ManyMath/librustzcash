@@ -34,7 +34,7 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, COINBASE_MATURITY_BLOCKS, NetworkUpgrade, Parameters},
     local_consensus::LocalNetwork,
     value::{COIN, Zatoshis},
-    zip315::NU7_DEFAULT_TX_EXPIRY_DELTA,
+    zip315::{NU7_DEFAULT_TX_EXPIRY_DELTA, default_tx_expiry_delta},
 };
 use zip321::{Payment, TransactionRequest};
 
@@ -58,8 +58,8 @@ use super::TestAccount;
 use crate::{
     data_api::{
         Account as _, AccountBalance, Balance, BlockMetadata, CoinbaseFilter, InputSource as _,
-        MaxSpendMode, ScannedBlock, TargetValue, TransactionExpiry, TransactionStatus, WalletRead,
-        WalletTest as _, WalletWrite,
+        MaxSpendMode, ScannedBlock, TargetValue, TransactionDataRequest, TransactionExpiry,
+        TransactionStatus, WalletRead, WalletTest as _, WalletWrite,
         chain::ChainState,
         testing::{
             AddressType, DataStoreFactory, ShieldedPool, TestBuilder, TestCache, TestState,
@@ -3162,6 +3162,101 @@ where
         Ok(None),
         "the output must be recorded as spent once its spend has been scanned",
     );
+}
+
+/// Tests that the wallet releases an output that it paid to one of its ephemeral addresses, in a
+/// transaction that it knows only from a compact block, once it has observed the output to be
+/// unspent above the default expiry height of that transaction, and not before.
+///
+/// A wallet restored from its seed is in this state if the second transaction of a ZIP 320
+/// transfer was never mined. A compact block does not carry the expiry height of a transaction.
+///
+/// `exp_value`, the value of the output, must be greater than the marginal fee.
+pub fn scanned_ephemeral_output_is_released_after_default_expiry<DSF>(
+    dsf: DSF,
+    cache: impl TestCache,
+    exp_value: Zatoshis,
+) where
+    DSF: DataStoreFactory,
+    <<DSF as DataStoreFactory>::DataStore as WalletRead>::AccountId:
+        ConditionallySelectable + Default + Ord + std::hash::Hash + Send + Sync + 'static,
+{
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(dsf)
+        .with_block_cache(cache)
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+    let account = st.test_account().cloned().unwrap();
+    let external_addr = wallet_taddr(st.wallet(), account.id());
+
+    let (funding_height, _, funding_txid) =
+        st.generate_next_block_transparent(&[], &[(external_addr, exp_value)]);
+    st.scan_cached_blocks(funding_height, 1);
+    let funding_outpoint = OutPoint::new(funding_txid.into(), 0);
+
+    let reserved = st
+        .wallet_mut()
+        .reserve_next_n_ephemeral_addresses(account.id(), 1, TransactionExpiry::NEVER)
+        .unwrap();
+    let ephemeral_addr = reserved[0].0;
+    let ephemeral_receiver = TransparentReceiver::from(ephemeral_addr);
+    let (transfer_height, _, transfer_txid) =
+        st.generate_next_block_transparent(&[funding_outpoint], &[(ephemeral_addr, exp_value)]);
+    st.scan_cached_blocks(transfer_height, 1);
+    let ephemeral_outpoint = OutPoint::new(transfer_txid.into(), 0);
+
+    let branch_id = BranchId::for_height(st.network(), transfer_height);
+    let default_expiry_height = transfer_height + default_tx_expiry_delta(branch_id);
+    let mut exp_released_balance = Balance::ZERO;
+    exp_released_balance.add_spendable_value(exp_value).unwrap();
+
+    for (observed_height, exp_output_value, exp_balance) in [
+        (default_expiry_height, None, Balance::ZERO),
+        (
+            default_expiry_height + 1,
+            Some(exp_value),
+            exp_released_balance,
+        ),
+    ] {
+        let first_height = st.latest_cached_block().unwrap().height() + 1;
+        let block_count = usize::try_from(observed_height + 1 - first_height).unwrap();
+        for _ in 0..block_count {
+            st.generate_empty_block();
+        }
+        st.scan_cached_blocks(first_height, block_count);
+
+        // No transaction spends the output, so the check that the wallet requests for the
+        // ephemeral address ends without a result.
+        let requests = st.wallet().transaction_data_requests().unwrap();
+        let address_check = requests
+            .into_iter()
+            .find_map(|request| match request {
+                TransactionDataRequest::TransactionsInvolvingAddress(check)
+                    if check.address() == ephemeral_receiver =>
+                {
+                    Some(check)
+                }
+                _ => None,
+            })
+            .expect("the wallet requests a check of the ephemeral address");
+        st.wallet_mut()
+            .notify_address_checked(address_check, observed_height)
+            .unwrap();
+
+        let target_height = TargetHeight::from(observed_height + 1);
+        let output = st
+            .wallet()
+            .get_unspent_transparent_output(&ephemeral_outpoint, target_height)
+            .unwrap();
+        assert_eq!(output.map(|utxo| utxo.value()), exp_output_value);
+        check_balance::<DSF>(
+            &st,
+            &account,
+            &ephemeral_addr,
+            ConfirmationsPolicy::MIN,
+            &exp_balance,
+        );
+    }
 }
 
 /// Returns the default external transparent receiver of the given account.

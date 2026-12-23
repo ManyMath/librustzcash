@@ -4778,7 +4778,7 @@ mod tests {
         },
         wallet::{Exposure, GapMetadata, TransparentAddressMetadata, WalletTransparentOutput},
     };
-    use zcash_primitives::block::BlockHash;
+    use zcash_primitives::{block::BlockHash, transaction::fees::zip317};
     use zip32::DiversifierIndex;
 
     use crate::{
@@ -5634,6 +5634,15 @@ mod tests {
             .prop_map(|delta| NonZeroU32::new(delta).expect("the range excludes zero"))
     }
 
+    /// Returns a strategy for the value of a transparent output that is worth spending.
+    fn arb_economic_value() -> impl Strategy<Value = Zatoshis> {
+        // The marginal fee is highest at the start of the chain.
+        let marginal_fee = zip317::marginal_fee(&TestBuilder::<(), ()>::DEFAULT_NETWORK, H0);
+        arb_zatoshis().prop_filter("the value exceeds the marginal fee", move |value| {
+            value > &marginal_fee
+        })
+    }
+
     /// Returns `true` if `e` is [`SqliteClientError::ReachedGapLimit`] for the internal scope
     /// at `expected_index`.
     fn is_internal_reached_gap_limit<A>(
@@ -5679,6 +5688,17 @@ mod tests {
                 TestDbFactory::default(),
                 BlockCache::new(),
                 expiry_delta,
+            );
+        }
+
+        #[test]
+        fn scanned_ephemeral_output_is_released_after_default_expiry(
+            exp_value in arb_economic_value(),
+        ) {
+            zcash_client_backend::data_api::testing::transparent::scanned_ephemeral_output_is_released_after_default_expiry(
+                TestDbFactory::default(),
+                BlockCache::new(),
+                exp_value,
             );
         }
     }
