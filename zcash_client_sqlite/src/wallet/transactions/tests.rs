@@ -907,3 +907,59 @@ fn abandonment_of_tex_child_preserves_mined_parent_and_releases_ephemeral_input(
             .is_empty()
     );
 }
+
+/// A wallet that abandons a transaction looks for other spends of its transparent inputs again.
+#[test]
+#[cfg(all(feature = "transparent-inputs", feature = "spend-index"))]
+fn abandonment_resumes_the_spend_search_of_transparent_inputs() {
+    use zcash_client_backend::{
+        data_api::{
+            testing::single_output_change_strategy, wallet::input_selection::GreedyInputSelector,
+        },
+        fees::StandardFeeRule,
+    };
+    use zcash_keys::keys::UnifiedAddressRequest;
+
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(TestDbFactory::default())
+        .with_block_cache(BlockCache::new())
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+    let account = st.test_account().cloned().unwrap();
+    let address = *st
+        .wallet()
+        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .unwrap()
+        .unwrap()
+        .transparent()
+        .unwrap();
+    let (height, _, funding) = st.generate_next_block_transparent(&[], &[(address, VALUE)]);
+    st.scan_cached_blocks(height, 1);
+    let request = TransactionDataRequest::GetSpendingTx(OutPoint::new(funding.into(), 0));
+    let is_searched = |st: &TestState<BlockCache, TestDb, LocalNetwork>| {
+        st.wallet()
+            .transaction_data_requests()
+            .unwrap()
+            .contains(&request)
+    };
+    assert!(is_searched(&st));
+
+    let txid = st
+        .shield_transparent_funds(
+            &GreedyInputSelector::new(),
+            &single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling),
+            Zatoshis::ZERO,
+            account.usk(),
+            &[address],
+            account.id(),
+            ConfirmationsPolicy::MIN,
+        )
+        .unwrap()[0];
+    assert!(!is_searched(&st));
+
+    st.wallet_mut().abandon_transaction(txid).unwrap();
+    assert!(
+        is_searched(&st),
+        "the search for a spend of the released output is resumed"
+    );
+}
