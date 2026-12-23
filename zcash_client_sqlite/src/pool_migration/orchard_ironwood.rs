@@ -192,7 +192,7 @@ pub(crate) fn active_anchor_bucket_intervals(
         .map_err(lift_store_error)
 }
 
-/// Roll every stored Orchard -> Ironwood migration back to `height`, which the wallet's own
+/// Roll the stored Orchard -> Ironwood migrations back to `height`, which the wallet's own
 /// truncation calls so that a migration's chain-derived state cannot outlive the chain state it
 /// was derived from. See [`store::truncate_to_height`].
 pub(crate) fn truncate_to_height(

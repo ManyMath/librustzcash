@@ -55,13 +55,15 @@
 //! A consumer records that it BROADCAST — testimony no scan can supply — and nothing more.
 //!
 //! BACKWARD, it is rolled back with the wallet: [`WalletWrite::truncate_to_height`] (and
-//! everything routed through it) drives each stored migration's own
+//! everything routed through it) drives the stored migration's own
 //! [`MigrationState::truncate_to_height`] at the height it ACTUALLY truncated to, in the same
 //! database transaction.
 //!
 //! So a consumer has no hook to remember in either direction: a mark can never rest on an
 //! observation the wallet has discarded, and a transaction can neither stay recorded mined above
-//! the wallet's own view of the chain nor lag behind it.
+//! the wallet's own view of the chain nor lag behind it. This holds for the latest migration of an
+//! account that is pending or complete. The record of an earlier one stays as it was when its
+//! successor was committed.
 //!
 //! [`WalletWrite::truncate_to_height`]: zcash_client_backend::data_api::WalletWrite::truncate_to_height
 //! [`MigrationState::truncate_to_height`]: zcash_pool_migration::engine::MigrationState::truncate_to_height
