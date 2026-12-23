@@ -814,10 +814,11 @@ pub(crate) fn active_anchor_bucket_intervals(
         .collect()
 }
 
-/// Roll every stored migration in `t` back to `height`, as the wallet's own truncation does to the
-/// state it derives from the chain: marks resting on rolled-back chain state are cleared, mined
-/// transactions above `height` are demoted to broadcast, and a `Complete` status a demotion
-/// unsettles reverts (see [`MigrationState::truncate_to_height`], which defines all three).
+/// Roll the latest migration of each account in `t` back to `height`, as the wallet's own
+/// truncation does to the state it derives from the chain: marks resting on rolled-back chain state
+/// are cleared, mined transactions above `height` are demoted to broadcast, and a `Complete` status
+/// a demotion unsettles reverts (see [`MigrationState::truncate_to_height`], which defines all
+/// three).
 ///
 /// This is driven from the wallet's truncation rather than left to the consumer because the two
 /// must not be able to disagree: a migration whose marks and mined heights outlive the chain state
@@ -830,21 +831,17 @@ pub(crate) fn truncate_to_height(
     t: &Tables,
     height: BlockHeight,
 ) -> Result<(), Error> {
-    // The walk visits every migration ROW whose determinations chain state can still revise: the
-    // pending rows, and the `Complete` ones — `Complete` is chain-derived and exactly as revocable
-    // as the chain it was derived from, so a reorg can un-mine a PREVIOUS migration's transfers
-    // and must demote it. The policy determinations (`failed`, `superseded`, `cancelled`) record
-    // decisions, not chain state, and stay put. Iterating rows rather than accounts is what
-    // reaches retained history at all; each row is rewritten in place by id, preserving its
-    // identity.
+    // The walk visits the LATEST migration row of each account, if chain state can still revise its
+    // determinations: a pending row, or a `Complete` one — `Complete` is chain-derived and exactly
+    // as revocable as the chain it was derived from. The policy determinations (`failed`,
+    // `superseded`, `cancelled`) record decisions, not chain state, and stay put. The row is
+    // rewritten in place by id, preserving its identity.
     //
-    // Known sharp edge, deliberate for now: demoting a `Complete` row whose account has since
-    // committed a NEW pending migration would violate the one-pending-per-account partial index,
-    // and this walk lets that surface as a constraint error rather than silently skipping the
-    // demotion — at that point two migrations genuinely claim liveness, and suppressing either
-    // record would be worse than failing loudly. The resolution (how a revived historical
-    // migration should coexist with its successor) is the history read API's problem, not the
-    // truncation walk's.
+    // An EARLIER migration stays put too. It was complete when its successor was committed, and an
+    // account has at most one pending migration, so demoting both would violate the partial index
+    // and fail the truncation of the wallet as a whole: it could neither follow the reorg nor be
+    // rescanned. The wallet's own record of the earlier transactions is rolled back regardless, and
+    // whatever they no longer spend is there for a later plan to migrate.
     let policy_terminal = MigrationStatus::terminal()
         .filter(|s| !matches!(s, MigrationStatus::Complete))
         .map(|s| format!("'{}'", s.wire_name()))
@@ -852,7 +849,9 @@ pub(crate) fn truncate_to_height(
         .join(", ");
     let rows: Vec<(i64, i64)> = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT id, account_id FROM {} WHERE status NOT IN ({})",
+            "SELECT id, account_id FROM {0}
+             WHERE status NOT IN ({1})
+             AND id IN (SELECT MAX(id) FROM {0} GROUP BY account_id)",
             t.migrations, policy_terminal
         ))?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;

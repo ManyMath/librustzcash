@@ -183,8 +183,8 @@ pub(crate) fn active_anchor_bucket_intervals(
         .map_err(lift_store_error)
 }
 
-/// Roll every stored Orchard -> Ironwood migration back to `height`, which the wallet's own
-/// truncation calls so that a migration's chain-derived state cannot outlive the chain state it
+/// Roll each account's latest Orchard -> Ironwood migration back to `height`, which the wallet's
+/// own truncation calls so that a migration's chain-derived state cannot outlive the chain state it
 /// was derived from. See [`store::truncate_to_height`].
 pub(crate) fn truncate_to_height(
     tx: &rusqlite::Transaction,
@@ -2368,6 +2368,88 @@ mod truncation_follows_the_wallet {
             (Some(low), Some(UnsatisfiableKind::InputsSpent)),
             "a mark resting on retained chain state stands, keeping what it recorded",
         );
+    }
+
+    /// Only an account's latest migration returns to life when its transactions are un-mined. If an
+    /// earlier one did too, the account would have two pending migrations, which the store refuses,
+    /// and the wallet could not be truncated.
+    #[test]
+    fn wallet_truncation_leaves_earlier_migrations_complete() {
+        for latest_status in [MigrationStatus::Complete, MigrationStatus::Cancelled] {
+            let mut st = TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .with_block_cache(BlockCache::new())
+                .with_account_from_sapling_activation(BlockHash([0; 32]))
+                .build();
+            let account = st
+                .test_account()
+                .expect("the test account exists")
+                .account()
+                .id();
+            let fvk = OrchardPoolTester::test_account_fvk(&st);
+            let (h, _, _) = st.generate_next_block(
+                &fvk,
+                AddressType::DefaultExternal,
+                Zatoshis::const_from_u64(100_000),
+            );
+            st.scan_cached_blocks(h, 1);
+            st.generate_and_scan_empty_blocks(12);
+            let tip = st
+                .wallet()
+                .chain_height()
+                .expect("reads the chain height")
+                .expect("the wallet has a chain tip");
+
+            let mined_at_tip = |id: u32| {
+                let txid = TxId::from_bytes([id as u8; 32]);
+                tx(id, MigrationTxState::Mined { txid, height: tip }, None)
+            };
+            let earlier = migration(MigrationStatus::Complete, vec![mined_at_tip(0)]);
+            let latest = migration(latest_status, vec![mined_at_tip(1)]);
+            {
+                let mut store = PoolMigrations::for_account(
+                    *st.network(),
+                    SystemClock,
+                    st.wallet_mut().conn_mut(),
+                    account,
+                )
+                .expect("the account exists");
+                for state in [&earlier, &latest] {
+                    store
+                        .replace_migration(state)
+                        .expect("persists the migration");
+                }
+            }
+
+            st.wallet_mut()
+                .truncate_to_height(tip - 3)
+                .expect("the wallet truncates");
+
+            let store = PoolMigrations::for_account(
+                *st.network(),
+                SystemClock,
+                st.wallet_mut().conn_mut(),
+                account,
+            )
+            .expect("the account exists");
+            let summaries = store.list_migrations().expect("lists the migrations");
+            assert_eq!(
+                summaries.iter().map(|m| m.status()).collect::<Vec<_>>(),
+                [
+                    match latest_status {
+                        MigrationStatus::Complete => MigrationStatus::InProgress,
+                        decided => decided,
+                    },
+                    MigrationStatus::Complete,
+                ],
+            );
+            assert_eq!(
+                store
+                    .get_migration_by_id(summaries[1].id())
+                    .expect("reads the migration"),
+                Some(earlier),
+            );
+        }
     }
 }
 
