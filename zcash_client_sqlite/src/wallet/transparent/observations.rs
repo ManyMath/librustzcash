@@ -30,8 +30,9 @@ use zcash_keys::{
     address::{Address, TransparentReceiver},
     encoding::AddressCodec,
     keys::transparent::{
-        NonHardenedChildIndex,
+        NonHardenedChildIndex, TransparentKeyScope,
         gap_limits::{GapLimits, ReconcileOutcome},
+        window::Window,
     },
 };
 use zcash_primitives::transaction::{Transaction, coinbase::is_coinbase};
@@ -46,9 +47,12 @@ use super::{
     put_transparent_output, queue_transparent_spend_detection,
 };
 use crate::{
-    AccountUuid, TxRef,
+    AccountRef, AccountUuid, TxRef,
     error::SqliteClientError,
-    wallet::{KeyScope, attribution::link_spend, parse_stored, queue_tx_retrieval, update_tx_fee},
+    wallet::{
+        KeyScope, attribution::link_spend, encoding::encode_diversifier_index_be, parse_stored,
+        queue_tx_retrieval, update_tx_fee,
+    },
 };
 
 /// The direction in which a transaction's transparent data names an address, as encoded in the
@@ -197,6 +201,13 @@ pub(crate) fn backfill_observations<P: consensus::Parameters>(
 pub(crate) enum ReconcileScope<'a> {
     /// Check only the given transparent addresses.
     Addresses(&'a [TransparentAddress]),
+    /// Check the addresses that the wallet stores for one account and key scope at the child
+    /// indices of the given window.
+    Window(
+        AccountRef,
+        TransparentKeyScope,
+        Window<NonHardenedChildIndex>,
+    ),
     /// Check every transparent address in the wallet's address book. This is what an account
     /// import and the index's own backfill need, since neither knows which addresses are new.
     AllAddresses,
@@ -323,6 +334,26 @@ pub(crate) fn reconcile_observations<P: consensus::Parameters>(
                 );
             }
             rows
+        }
+        ReconcileScope::Window(account_id, key_scope, window) => {
+            // The diversifier index is the last column of the index that finds the rows of an
+            // account and key scope.
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {OBSERVED_INVOLVEMENT_COLUMNS} {OBSERVED_INVOLVEMENT_SOURCE}
+                 WHERE a.account_id = :account_id
+                 AND a.key_scope = :key_scope
+                 AND a.diversifier_index_be BETWEEN :first AND :last"
+            ))?;
+            stmt.query_and_then(
+                named_params![
+                    ":account_id": account_id.0,
+                    ":key_scope": KeyScope::try_from(key_scope)?.encode(),
+                    ":first": encode_diversifier_index_be(window.start().into()),
+                    ":last": encode_diversifier_index_be(window.last().into()),
+                ],
+                |row| ObservedInvolvement::from_row(params, row),
+            )?
+            .collect::<Result<Vec<_>, _>>()?
         }
     };
 
@@ -671,7 +702,12 @@ pub(crate) mod tests {
         bundle::{Authorized as TransparentAuthorized, OutPoint, TxIn, TxOut},
     };
     use assert_matches::assert_matches;
-    use proptest::{collection::vec, option, prelude::*, test_runner::TestRunner};
+    use proptest::{
+        collection::{btree_set, vec},
+        option,
+        prelude::*,
+        test_runner::TestRunner,
+    };
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
     use rusqlite::named_params;
     use transparent::{
@@ -1697,6 +1733,77 @@ pub(crate) mod tests {
         expected.sort();
         assert_eq!(received_outputs(conn), expected);
         assert_eq!(spend_search_queue(conn).len(), involved_indices.len());
+    }
+
+    /// Advancing the gap limit stores every address that is missing from the window, wherever in
+    /// the window it lies.
+    #[test]
+    fn gap_advance_stores_the_missing_addresses_of_the_window() {
+        let st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let network = *st.network();
+        let account_uuid = st.test_account().unwrap().id();
+        let gap_limits = GapLimits::default();
+        let size = gap_limits.external().get();
+
+        TestRunner::default()
+            .run(&btree_set(0..size, 0..=size as usize), |missing| {
+                // Each case runs in a transaction that is dropped, and so rolled back.
+                let conn = st.wallet().db().conn.unchecked_transaction().unwrap();
+                let account_ref = get_account_ref(&conn, account_uuid).unwrap();
+                let exp_receivers = external_receivers(&conn);
+                for index in missing {
+                    conn.execute(
+                        "DELETE FROM addresses
+                         WHERE account_id = :account_id AND key_scope = :key_scope
+                         AND transparent_child_index = :index",
+                        named_params![
+                            ":account_id": account_ref.0,
+                            ":key_scope": KeyScope::EXTERNAL.encode(),
+                            ":index": index,
+                        ],
+                    )
+                    .unwrap();
+                }
+
+                generate_gap_addresses(
+                    &conn,
+                    &network,
+                    &gap_limits,
+                    account_ref,
+                    TransparentKeyScope::EXTERNAL,
+                    UnifiedAddressRequest::ALLOW_ALL,
+                    false,
+                )
+                .unwrap();
+                let receivers = external_receivers(&conn);
+
+                prop_assert_eq!(receivers, exp_receivers);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Reads back the child index and the transparent receiver of every external address, in the
+    /// order of the indices.
+    fn external_receivers(conn: &rusqlite::Connection) -> Vec<(u32, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT transparent_child_index, cached_transparent_receiver_address
+                 FROM addresses
+                 WHERE key_scope = :key_scope AND transparent_child_index IS NOT NULL
+                 ORDER BY transparent_child_index",
+            )
+            .unwrap();
+        stmt.query_map(
+            named_params![":key_scope": KeyScope::EXTERNAL.encode()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
     }
 
     /// The greatest number of blocks below the chain tip at which [`arb_payment_history`] mines
