@@ -87,7 +87,9 @@ use crate::{
     util::Clock,
     wallet::{
         TxQueryType,
-        common::{tx_spends_account_output_condition, tx_unexpired_condition},
+        common::{
+            default_tx_expiry_delta_sql, tx_spends_account_output_condition, tx_unexpired_condition,
+        },
         get_account,
         locking::{
             is_locked_at, output_eligible_condition, overridable_owners_rarray, push_lock_params,
@@ -2314,6 +2316,10 @@ fn push_required_confirmations_params<'a>(
 /// address, it either had no inputs belonging to the wallet, or has been confirmed
 /// to be unspent after the transaction that created it would have expired.
 ///
+/// If the wallet does not know the expiry height of that transaction, because it has only
+/// scanned the transaction, the condition uses the default expiry delta for the height at which
+/// the wallet first observed the transaction, as [`tx_unexpired_condition`] does.
+///
 /// TODO: This fragment is very unwieldy; it really doesn't work well as a fragment. It would be
 /// much better if it could be expressed as a view somehow; the problem is that views can't be
 /// parameterized, and there are numerous interacting checks that need to be made against the
@@ -2332,13 +2338,16 @@ fn push_required_confirmations_params<'a>(
 /// - The parent is responsible for ensuring that this condition will only be checked for
 ///   outputs that have already otherwise been verified to be spendable, i.e. it must be
 ///   used as a strictly constricting clause on the set of outputs.
-pub(crate) fn excluding_wallet_internal_ephemeral_outputs(
+pub(crate) fn excluding_wallet_internal_ephemeral_outputs<P: consensus::Parameters>(
+    params: &P,
     transparent_received_outputs: &str,
     addresses: &str,
     tx: &str,
     accounts: &str,
 ) -> String {
     let ephemeral_key_scope = KeyScope::Ephemeral.encode();
+    let first_observed_height = format!("{tx}.min_observed_height");
+    let default_expiry_delta = default_tx_expiry_delta_sql(params, &first_observed_height);
     format!(
         r#"
         -- the receiving address is not an ephemeral address
@@ -2355,7 +2364,10 @@ pub(crate) fn excluding_wallet_internal_ephemeral_outputs(
         -- ephemeral output, and the output having been observed to be unspent above this height
         -- indicates that the subsequent spend failed and the spending transaction will have
         -- expired.
-        OR {transparent_received_outputs}.max_observed_unspent_height > {tx}.expiry_height
+        OR {transparent_received_outputs}.max_observed_unspent_height > IFNULL(
+            {tx}.expiry_height,
+            {first_observed_height} + {default_expiry_delta}
+        )
         "#
     )
 }
@@ -2490,7 +2502,7 @@ pub(crate) fn get_wallet_transparent_output<P: consensus::Parameters>(
          )",
         tx_unexpired_condition(params, "t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
         excluding_immature_coinbase_outputs("t"),
     ))?;
 
@@ -2587,7 +2599,7 @@ fn spendable_transparent_outputs_query<P: consensus::Parameters>(
          ORDER BY {order_by_sql}",
         transparent_confirmations_condition("u", "addresses", "t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
         foreign_scope = KeyScope::Foreign.encode(),
         legacy_coin_kind = TransparentCoinKind::Legacy.encode(),
         pq_coin_kind = TransparentCoinKind::PqP2sh.encode(),
@@ -3172,7 +3184,7 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
         transparent_output_change_condition("u", "addresses", "t"),
         tx_mined_or_unexpired_condition("t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
     ))?;
 
     let account_uuid_arg = account_uuid.0;
@@ -3262,7 +3274,7 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
         transparent_output_change_condition("u", "addresses", "t"),
         tx_mined_or_unexpired_condition("t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
     ))?;
 
     let target_height_arg = u32::from(target_height);
