@@ -5078,7 +5078,7 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
         )?;
     }
 
-    // Roll every stored pool migration back with the wallet. A migration's marks and mined heights
+    // Roll each account's latest pool migration back with the wallet. Its marks and mined heights
     // are chain-derived exactly as the wallet's own scanned state is, and must not be able to
     // outlive it: an unsatisfiability mark resting on a rolled-back observation would strand live
     // value behind evidence that no longer exists, and a transaction still recorded mined above the
