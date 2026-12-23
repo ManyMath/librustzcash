@@ -85,7 +85,9 @@ use crate::{
     util::Clock,
     wallet::{
         TxQueryType,
-        common::{tx_spends_account_output_condition, tx_unexpired_condition},
+        common::{
+            default_tx_expiry_delta_sql, tx_spends_account_output_condition, tx_unexpired_condition,
+        },
         get_account,
         locking::{
             is_locked_at, output_eligible_condition, overridable_owners_rarray, push_lock_params,
@@ -2312,6 +2314,10 @@ fn push_required_confirmations_params<'a>(
 /// address, it either had no inputs belonging to the wallet, or has been confirmed
 /// to be unspent after the transaction that created it would have expired.
 ///
+/// If the wallet does not know the expiry height of that transaction, because it has only
+/// scanned the transaction, the condition uses the default expiry delta for the height at which
+/// the wallet first observed the transaction, as [`tx_unexpired_condition`] does.
+///
 /// TODO: This fragment is very unwieldy; it really doesn't work well as a fragment. It would be
 /// much better if it could be expressed as a view somehow; the problem is that views can't be
 /// parameterized, and there are numerous interacting checks that need to be made against the
@@ -2330,13 +2336,16 @@ fn push_required_confirmations_params<'a>(
 /// - The parent is responsible for ensuring that this condition will only be checked for
 ///   outputs that have already otherwise been verified to be spendable, i.e. it must be
 ///   used as a strictly constricting clause on the set of outputs.
-pub(crate) fn excluding_wallet_internal_ephemeral_outputs(
+pub(crate) fn excluding_wallet_internal_ephemeral_outputs<P: consensus::Parameters>(
+    params: &P,
     transparent_received_outputs: &str,
     addresses: &str,
     tx: &str,
     accounts: &str,
 ) -> String {
     let ephemeral_key_scope = KeyScope::Ephemeral.encode();
+    let first_observed_height = format!("{tx}.min_observed_height");
+    let default_expiry_delta = default_tx_expiry_delta_sql(params, &first_observed_height);
     format!(
         r#"
         -- the receiving address is not an ephemeral address
@@ -2353,7 +2362,10 @@ pub(crate) fn excluding_wallet_internal_ephemeral_outputs(
         -- ephemeral output, and the output having been observed to be unspent above this height
         -- indicates that the subsequent spend failed and the spending transaction will have
         -- expired.
-        OR {transparent_received_outputs}.max_observed_unspent_height > {tx}.expiry_height
+        OR {transparent_received_outputs}.max_observed_unspent_height > IFNULL(
+            {tx}.expiry_height,
+            {first_observed_height} + {default_expiry_delta}
+        )
         "#
     )
 }
@@ -2488,7 +2500,7 @@ pub(crate) fn get_wallet_transparent_output<P: consensus::Parameters>(
          )",
         tx_unexpired_condition(params, "t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
         excluding_immature_coinbase_outputs("t"),
     ))?;
 
@@ -2585,7 +2597,7 @@ fn spendable_transparent_outputs_query<P: consensus::Parameters>(
          ORDER BY {order_by_sql}",
         transparent_confirmations_condition("u", "addresses", "t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
         foreign_scope = KeyScope::Foreign.encode(),
         legacy_coin_kind = TransparentCoinKind::Legacy.encode(),
         pq_coin_kind = TransparentCoinKind::PqP2sh.encode(),
@@ -3170,7 +3182,7 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
         transparent_output_change_condition("u", "addresses", "t"),
         tx_mined_or_unexpired_condition("t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
     ))?;
 
     let account_uuid_arg = account_uuid.0;
@@ -3260,7 +3272,7 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
         transparent_output_change_condition("u", "addresses", "t"),
         tx_mined_or_unexpired_condition("t"),
         spent_utxos_clause(params),
-        excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
+        excluding_wallet_internal_ephemeral_outputs(params, "u", "addresses", "t", "accounts"),
     ))?;
 
     let target_height_arg = u32::from(target_height);
@@ -3423,6 +3435,9 @@ pub(crate) fn notify_address_checked<P: consensus::Parameters>(
 /// Sets the max observed unspent height for all unspent transparent outputs received at the given
 /// address to at least the given height (calling this method will not cause the max observed
 /// unspent height to decrease).
+///
+/// An output is unspent if the wallet knows of no transaction that spends it, or only of
+/// transactions that have expired without being mined.
 pub(crate) fn update_observed_unspent_heights<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
@@ -3438,7 +3453,7 @@ pub(crate) fn update_observed_unspent_heights<P: consensus::Parameters>(
         checked_at, addr_str
     );
 
-    let mut stmt_update_observed_unspent = conn.prepare(
+    let mut stmt_update_observed_unspent = conn.prepare(&format!(
         "UPDATE transparent_received_outputs AS tro
          SET max_observed_unspent_height = CASE
             WHEN max_observed_unspent_height IS NULL THEN :checked_at
@@ -3446,15 +3461,15 @@ pub(crate) fn update_observed_unspent_heights<P: consensus::Parameters>(
             ELSE max_observed_unspent_height
          END
          WHERE address = :addr_str
-         AND tro.id NOT IN (
-             SELECT transparent_received_output_id
-             FROM transparent_received_output_spends
-         )",
-    )?;
+         AND tro.id NOT IN ({}) -- the output is unspent",
+        spent_utxos_clause(params),
+    ))?;
 
+    let target_height = TargetHeight::from(checked_at + 1);
     stmt_update_observed_unspent.execute(named_params![
         ":addr_str": addr_str,
-        ":checked_at": u32::from(checked_at)
+        ":checked_at": u32::from(checked_at),
+        ":target_height": u32::from(target_height),
     ])?;
 
     Ok(())
@@ -4776,7 +4791,7 @@ mod tests {
         },
         wallet::{Exposure, GapMetadata, TransparentAddressMetadata, WalletTransparentOutput},
     };
-    use zcash_primitives::block::BlockHash;
+    use zcash_primitives::{block::BlockHash, transaction::fees::zip317};
     use zip32::DiversifierIndex;
 
     use crate::{
@@ -5640,6 +5655,15 @@ mod tests {
             .prop_map(|delta| NonZeroU32::new(delta).expect("the range excludes zero"))
     }
 
+    /// Returns a strategy for the value of a transparent output that is worth spending.
+    fn arb_economic_value() -> impl Strategy<Value = Zatoshis> {
+        // The marginal fee is highest at the start of the chain.
+        let marginal_fee = zip317::marginal_fee(&TestBuilder::<(), ()>::DEFAULT_NETWORK, H0);
+        arb_zatoshis().prop_filter("the value exceeds the marginal fee", move |value| {
+            value > &marginal_fee
+        })
+    }
+
     /// Returns `true` if `e` is [`SqliteClientError::ReachedGapLimit`] for the internal scope
     /// at `expected_index`.
     fn is_internal_reached_gap_limit<A>(
@@ -5685,6 +5709,19 @@ mod tests {
                 TestDbFactory::default(),
                 BlockCache::new(),
                 expiry_delta,
+            );
+        }
+
+        #[test]
+        fn scanned_ephemeral_output_is_released_after_default_expiry(
+            exp_value in arb_economic_value(),
+            spend_is_reorged in any::<bool>(),
+        ) {
+            zcash_client_backend::data_api::testing::transparent::scanned_ephemeral_output_is_released_after_default_expiry(
+                TestDbFactory::default(),
+                BlockCache::new(),
+                exp_value,
+                spend_is_reorged,
             );
         }
     }
