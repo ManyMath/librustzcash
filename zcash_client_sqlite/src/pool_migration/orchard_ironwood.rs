@@ -2108,7 +2108,7 @@ mod mined_height {
 #[cfg(all(test, feature = "orchard"))]
 mod truncation_follows_the_wallet {
     use zcash_client_backend::data_api::testing::{
-        AddressType, TestBuilder, orchard::OrchardPoolTester, pool::ShieldedPoolTester,
+        AddressType, TestBuilder, TestState, orchard::OrchardPoolTester, pool::ShieldedPoolTester,
     };
     use zcash_client_backend::data_api::{Account as _, WalletRead, WalletWrite};
     use zcash_pool_migration::denomination::DenominationPlan;
@@ -2123,11 +2123,16 @@ mod truncation_follows_the_wallet {
     use zcash_primitives::block::BlockHash;
     use zcash_protocol::TxId;
     use zcash_protocol::consensus::BlockHeight;
+    use zcash_protocol::local_consensus::LocalNetwork;
     use zcash_protocol::value::Zatoshis;
     use zcash_protocol::zip315::TargetHeight;
 
-    use super::PoolMigrations;
-    use crate::testing::{BlockCache, db::TestDbFactory};
+    use super::{PoolMigrations, TABLES};
+    use crate::error::SqliteClientError;
+    use crate::testing::{
+        BlockCache,
+        db::{TestDb, TestDbFactory},
+    };
     use crate::util::SystemClock;
 
     /// A migration transaction in `state`, marked at `unsatisfiable_at`; the plan-shaped fields are
@@ -2348,6 +2353,105 @@ mod truncation_follows_the_wallet {
             (Some(low), Some(UnsatisfiableKind::InputsSpent)),
             "a mark resting on retained chain state stands, keeping what it recorded",
         );
+    }
+
+    /// A wallet and the height of its chain tip, where one transaction of each of the account's
+    /// two migrations is mined. `statuses` holds the earlier migration first.
+    fn wallet_with_two_migrations(
+        statuses: [MigrationStatus; 2],
+    ) -> (TestState<BlockCache, TestDb, LocalNetwork>, BlockHeight) {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account = st
+            .test_account()
+            .expect("the test account exists")
+            .account()
+            .id();
+        let tip = st.generate_and_scan_empty_blocks(12);
+        let network = *st.network();
+        let mut store =
+            PoolMigrations::for_account(network, SystemClock, st.wallet_mut().conn_mut(), account)
+                .expect("the account exists");
+        for (id, status) in (0..).zip(statuses) {
+            let txid = TxId::from_bytes([id as u8; 32]);
+            let mined = tx(id, MigrationTxState::Mined { txid, height: tip }, None);
+            store
+                .replace_migration(&migration(status, vec![mined]))
+                .expect("persists the migration");
+        }
+        (st, tip)
+    }
+
+    /// The migrations of the wallet's account, the latest first.
+    fn stored_migrations(
+        st: &mut TestState<BlockCache, TestDb, LocalNetwork>,
+    ) -> Vec<MigrationState> {
+        let account = st
+            .test_account()
+            .expect("the test account exists")
+            .account()
+            .id();
+        let network = *st.network();
+        let store =
+            PoolMigrations::for_account(network, SystemClock, st.wallet_mut().conn_mut(), account)
+                .expect("the account exists");
+        store
+            .list_migrations()
+            .expect("lists the migrations")
+            .iter()
+            .map(|summary| {
+                store
+                    .get_migration_by_id(summary.id())
+                    .expect("reads the migration")
+                    .expect("the migration is present")
+            })
+            .collect()
+    }
+
+    /// An account has at most one pending migration. Of the `Complete` ones that a truncation
+    /// un-mines, only the latest becomes pending again, and none does if the account has a pending
+    /// one. A cancelled migration stays cancelled, whichever comes before it.
+    #[test]
+    fn wallet_truncation_rolls_back_one_migration_of_an_account() {
+        use MigrationStatus::{Cancelled, Complete, InProgress};
+
+        for (latest, rolled_back) in [(Complete, 0), (InProgress, 0), (Cancelled, 1)] {
+            let (mut st, tip) = wallet_with_two_migrations([Complete, latest]);
+            let mut exp = stored_migrations(&mut st);
+
+            let truncated_to = st
+                .wallet_mut()
+                .truncate_to_height(tip - 3)
+                .expect("the wallet truncates");
+
+            let _ = exp[rolled_back].truncate_to_height(truncated_to, TABLES.nullifier_binding);
+            assert_eq!(exp[rolled_back].status(), InProgress);
+            assert_eq!(stored_migrations(&mut st), exp);
+        }
+    }
+
+    /// The truncation of the wallet and that of its migrations persist together or not at all.
+    #[test]
+    fn a_failed_wallet_truncation_persists_nothing() {
+        let (mut st, tip) = wallet_with_two_migrations([MigrationStatus::Complete; 2]);
+        let exp = stored_migrations(&mut st);
+
+        let result: Result<(), SqliteClientError> =
+            st.wallet_mut().db_mut().transactionally(|wdb| {
+                wdb.truncate_to_height(tip - 3)?;
+                Err(SqliteClientError::AccountUnknown)
+            });
+        assert!(matches!(result, Err(SqliteClientError::AccountUnknown)));
+
+        assert_eq!(stored_migrations(&mut st), exp);
+        let max_scanned = st
+            .wallet()
+            .block_max_scanned()
+            .expect("reads the scanned blocks");
+        assert_eq!(max_scanned.map(|block| block.block_height()), Some(tip));
     }
 }
 
